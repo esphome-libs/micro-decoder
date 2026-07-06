@@ -118,6 +118,21 @@ public:
     MICRO_DECODER_NODISCARD
     bool play_buffer(const uint8_t* data, size_t length, AudioFileType type);
 
+    /// @brief Starts decoding audio from an in-memory buffer, detecting the format
+    /// from the buffer contents
+    /// Equivalent to the three-argument overload with the type resolved via
+    /// detect_audio_file_type_from_content().
+    /// @note The buffer must remain valid until `stop()` returns or the decoder source is
+    /// destroyed. Spawns a decoder thread.
+    /// @note Calls `stop()` first if already active.
+    /// @param data Pointer to the audio data buffer (must not be nullptr)
+    /// @param length Length of the buffer in bytes (must be > 0)
+    /// @return false if data is null, length is zero, the format cannot be detected from the
+    /// content, or no listener is set, leaving the state unchanged. Returns false (and
+    /// transitions to FAILED) on initialization failure or if the decoder thread cannot be
+    /// created. Decode errors are reported asynchronously via on_state_change(FAILED).
+    bool play_buffer(const uint8_t* data, size_t length);
+
     /// @brief Requests a stop and waits for all threads to finish
     /// After stop() returns, the state is IDLE (if previously PLAYING or FAILED)
     /// or unchanged (if already IDLE). The ring buffer is freed unless

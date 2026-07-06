@@ -121,6 +121,14 @@ struct DecoderSource::Impl {
 
     explicit Impl(const DecoderConfig& cfg)
         : config(cfg), initialized_(this->event_flags.create()) {
+        if (this->config.ring_buffer_size < MIN_RING_BUFFER_SIZE) {
+            // Both values are below 512, so they fit %u; newlib-nano's printf on ESP-IDF may
+            // not support %zu
+            MD_LOGW(TAG, "ring_buffer_size %u is below the minimum; using %u bytes",
+                    static_cast<unsigned>(this->config.ring_buffer_size),
+                    static_cast<unsigned>(MIN_RING_BUFFER_SIZE));
+            this->config.ring_buffer_size = MIN_RING_BUFFER_SIZE;
+        }
         // Claim the ring buffer up front so the fragmentation-sensitive allocation happens
         // once, here, rather than on every play_url(). A failure is not fatal: it costs that
         // head start, and ensure_ring_buffer() retries at play time.
@@ -613,6 +621,22 @@ bool DecoderSource::play_url(const std::string& url) {
     }
 
     return true;
+}
+
+bool DecoderSource::play_buffer(const uint8_t* data, size_t length) {
+    if (data == nullptr || length == 0) {
+        MD_LOGE(TAG, "Null or empty buffer");
+        return false;
+    }
+
+    AudioFileType type = detect_audio_file_type_from_content(data, length);
+    if (type == AudioFileType::NONE) {
+        MD_LOGE(TAG, "Could not detect audio file type from buffer contents");
+        return false;
+    }
+
+    MD_LOGD(TAG, "Detected %s from buffer contents", audio_file_type_to_string(type));
+    return this->play_buffer(data, length, type);
 }
 
 bool DecoderSource::play_buffer(const uint8_t* data, size_t length, AudioFileType type) {

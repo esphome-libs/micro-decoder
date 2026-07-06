@@ -195,7 +195,7 @@ if (!ok) {
 
 On constrained targets, thread creation is the failure most worth handling: the reader stack is allocated from internal RAM, so a device short on it fails here. Surface the `false` to the user instead of treating `play_url()` as infallible.
 
-Supported schemes: `http://`, `https://`. The audio format is detected from the `Content-Type` response header, falling back to the URL file extension.
+Supported schemes: `http://`, `https://`. The audio format is detected from the `Content-Type` response header, falling back to the URL file extension. When neither identifies the format, or the header names an Ogg type (which does not say whether the stream is FLAC, Opus, or Vorbis), the reader also checks the first bytes of the body with `detect_audio_file_type_from_content()`, and a match there wins. Those bytes are read straight into the ring buffer and decoded as usual, so checking them costs no extra copy. A generic `application/octet-stream` response or an Opus stream served as plain `audio/ogg` therefore plays correctly.
 
 For HTTPS, server certificates are verified against the platform default trust store: on ESP-IDF this is the built-in MbedTLS certificate bundle (requires `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE`); on host it is the system trust store. To pin a custom CA — for example a private server — set `DecoderConfig::http_ca_certificate` to the PEM-encoded certificate content (not a file path):
 
@@ -218,6 +218,14 @@ bool ok = decoder.play_buffer(file_data.data(), file_data.size(), type);
 ```
 
 The buffer must remain valid until `stop()` returns or the decoder is destroyed. `play_buffer()` always calls `stop()` first, then spawns only a decoder thread -- no reader thread is needed. Returns `false` if `data` is null, `length` is zero, or `type` is `AudioFileType::NONE` (state unchanged), or if initialization fails or the decoder thread cannot be created (state transitions to `FAILED`). Decode errors are surfaced later via `DecoderState::FAILED`.
+
+To detect the format from the buffer's own bytes instead, leave out the type:
+
+```cpp
+bool ok = decoder.play_buffer(file_data.data(), file_data.size());
+```
+
+This overload also returns `false`, with the state unchanged, when the format cannot be detected from the content.
 
 ### Detecting the Audio Format
 
@@ -251,6 +259,22 @@ The recognized Content-Types and extensions are:
 | `WAV` | `audio/wav`, `audio/x-wav`, `audio/wave` | `.wav` |
 
 Ogg can carry either codec, so a plain `audio/ogg` Content-Type and the `.ogg` extension resolve to Vorbis; Opus requires an explicit signal (`audio/opus`, a `codecs=opus` parameter, or the `.opus` extension). Detection never returns a type whose codec is compiled out; it yields `AudioFileType::NONE` instead.
+
+`detect_audio_file_type_from_content()` identifies the format from the first bytes of the stream itself. `DETECT_CONTENT_RECOMMENDED_BYTES` (64) is enough for every signature it knows; a shorter buffer may still match, and it never reads past `length`.
+
+```cpp
+AudioFileType type = detect_audio_file_type_from_content(file_data.data(), file_data.size());
+```
+
+| Type | Signature |
+|---|---|
+| `FLAC` | `fLaC` marker, or an Ogg page whose first packet starts with `\x7fFLAC` |
+| `MP3` | An `ID3` tag, or an MPEG Layer III frame header with valid version, bitrate, and sample-rate fields |
+| `OPUS` | An Ogg page whose first packet starts with `OpusHead` |
+| `VORBIS` | An Ogg page whose first packet starts with `\x01vorbis` |
+| `WAV` | `RIFF` followed by `WAVE` at offset 8 |
+
+An Ogg page whose first packet is none of these returns `AudioFileType::NONE` rather than a guess. Like `detect_audio_file_type()`, it never returns a type whose codec is compiled out.
 
 ## Step 5: Pump Events with loop()
 
@@ -361,7 +385,7 @@ int main() {
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `ring_buffer_size` | `size_t` | `49152` (48 KB) | Ring buffer size in bytes between the reader and decoder threads. Larger values absorb more HTTP jitter at the cost of memory. |
+| `ring_buffer_size` | `size_t` | `49152` (48 KB) | Ring buffer size in bytes between the reader and decoder threads. Larger values absorb more HTTP jitter at the cost of memory. Values below `MIN_RING_BUFFER_SIZE` (512 bytes) are raised to it, so the start of a stream always fits for format detection. |
 | `persistent_ring_buffer` | `bool` | `false` | Keep the ring buffer allocated for the lifetime of the `DecoderSource`. When `false`, `play_url()` allocates it and `stop()` frees it. When `true`, it is allocated once at construction and reused, trading the memory for moving the fragmentation-sensitive allocation to construction time. A construction-time failure is logged and `play_url()` falls back to allocating on demand. A reused buffer is emptied before each playback. Buffer playback never allocates a ring buffer either way. |
 | `persistent_threads` | `bool` | `false` | Keep the reader and decoder threads alive between playbacks. When `false`, each `play_*()` call creates the threads it needs and `stop()` joins them. When `true`, each thread is created the first time it is needed and then parks between playbacks until the `DecoderSource` is destroyed, removing the per-playback task creation and stack allocation at the cost of holding both stacks for the object's lifetime. Codec state is still rebuilt for every playback. |
 | `transfer_buffer_size` | `size_t` | `8192` (8 KB) | Size in bytes of the flat buffer the decoder stages decoded audio in before `on_audio_write()`. The decoder may grow it if a stream needs more. Also caps how many encoded bytes the decoder takes from the ring buffer at once. The reader keeps no staging buffer of its own: it hands ring buffer storage straight to the HTTP client. |

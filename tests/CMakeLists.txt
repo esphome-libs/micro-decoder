@@ -83,6 +83,9 @@ enable_testing()
 set(DECODER_TESTS
     detect_content_type
     detect_url_extension
+    detect_content_signatures
+    detect_content_short_buffers
+    detect_content_false_positives
     stream_info
     transfer_buffer
     ring_buffer_write_acquire
@@ -93,6 +96,7 @@ set(DECODER_TESTS
     event_flags
     play_buffer_validation
     play_buffer_passthrough
+    play_buffer_autodetect
     play_buffer_backpressure
     play_buffer_stop_deferred
     stop_from_callback
@@ -102,6 +106,7 @@ set(DECODER_TESTS
     play_url_small_ring_buffer
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback
+    play_url_content_sniff
     play_url_error_states
     play_url_stop_mid_stream
     play_url_stop_with_full_ring_buffer
