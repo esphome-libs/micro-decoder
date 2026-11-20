@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "md_transfer_buffer.h"
 #include "micro_decoder/types.h"
 #include "platform/http_client.h"
 #include "ring_buffer.h"
@@ -41,7 +40,7 @@ enum class AudioReaderState : uint8_t {
  * @brief Reads raw audio data from an HTTP URL into a RingBuffer.
  *
  * Runs on the reader thread. Typical usage:
- *   1. Construct with a TransferBuffer size and HTTP timeout.
+ *   1. Construct with the HTTP timeouts and receive buffer size.
  *   2. Call set_sink() to set the destination RingBuffer.
  *   3. Call start_url() to connect and detect the file type.
  *   4. Call run() in a loop until it returns FINISHED or FAILED.
@@ -49,7 +48,7 @@ enum class AudioReaderState : uint8_t {
  * @code
  * RingBuffer rb;
  * rb.create(65536);
- * AudioReader reader(4096, 5000, 500, 20, 2048, "my-agent/1.0", "");
+ * AudioReader reader(5000, 500, 20, 2048, "my-agent/1.0", "");
  * reader.set_sink(&rb);
  * if (reader.start_url("http://example.com/song.flac")) {
  *     AudioFileType type = reader.file_type();
@@ -59,10 +58,9 @@ enum class AudioReaderState : uint8_t {
  */
 class AudioReader {
 public:
-    explicit AudioReader(size_t transfer_buffer_size, uint32_t http_timeout_ms,
-                         uint32_t http_read_timeout_ms, uint32_t write_timeout_ms,
-                         size_t http_rx_buffer_size, std::string user_agent,
-                         std::string ca_certificate);
+    explicit AudioReader(uint32_t http_timeout_ms, uint32_t http_read_timeout_ms,
+                         uint32_t write_timeout_ms, size_t http_rx_buffer_size,
+                         std::string user_agent, std::string ca_certificate);
     ~AudioReader();
 
     AudioReader(const AudioReader&) = delete;
@@ -96,7 +94,7 @@ public:
     /// @return true on successful connection
     bool start_url(const std::string& url);
 
-    /// @brief Reads a chunk of data and forwards it to the ring buffer
+    /// @brief Reads a chunk of data directly into the ring buffer
     /// @note Call in a loop until the return value is not READING.
     /// @return Current reader state after this iteration
     AudioReaderState run();
@@ -104,7 +102,6 @@ public:
 private:
     // Struct fields
     HttpRequest request_;
-    TransferBuffer transfer_buffer_;
 
     // Pointer fields
     std::unique_ptr<HttpClient> client_;
@@ -120,9 +117,6 @@ private:
 
     // 8-bit fields
     AudioFileType file_type_{AudioFileType::NONE};
-
-    // bool fields
-    bool allocation_ok_{false};
 };
 
 }  // namespace micro_decoder

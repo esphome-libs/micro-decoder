@@ -23,7 +23,7 @@
  * WAV is raw PCM pass-through, so a synthesized in-memory WAV whose payload
  * must come out of on_audio_write() bit-exact is the end-to-end reference:
  * any byte dropped, duplicated, or reordered anywhere in the pipeline
- * (HTTP client -> TransferBuffer -> RingBuffer -> AudioDecoder -> listener,
+ * (HTTP client -> RingBuffer -> AudioDecoder -> listener,
  * including backpressure retries) shows up as a mismatch. No fixture files
  * are needed; everything is generated in code.
  *
@@ -673,7 +673,7 @@ static bool test_transfer_buffer() {
 }
 
 // ============================================================================
-// RingBuffer (host SPSC implementation)
+// RingBuffer
 // ============================================================================
 
 static bool test_ring_buffer_basic() {
@@ -805,6 +805,184 @@ static bool test_ring_buffer_threaded() {
     CHECK(!mismatch);
     CHECK_EQ(received, TOTAL);
     CHECK_EQ(rb.available(), 0u);
+    return true;
+}
+
+static bool test_ring_buffer_write_acquire() {
+    // The producer's zero-copy path: regions point into storage, never cross its end,
+    // and stay invisible to the consumer until committed.
+    RingBuffer rb;
+
+    // Nothing allocated: every entry point reports empty rather than touching storage
+    uint8_t* dest = nullptr;
+    size_t space = 0;
+    rb.write_acquire(&dest, &space, 16, 0);
+    CHECK(dest == nullptr);
+    CHECK_EQ(space, 0u);
+    CHECK(!rb.allocated());
+    CHECK(!rb.reset());
+
+    CHECK(rb.create(64));
+    CHECK(rb.allocated());
+
+    // max_len caps the region; an uncommitted region is not readable
+    rb.write_acquire(&dest, &space, 16, 0);
+    CHECK(dest != nullptr);
+    CHECK_EQ(space, 16u);
+    CHECK_EQ(rb.available(), 0u);
+
+    // Acquiring again without committing hands back the same region
+    uint8_t* again = nullptr;
+    rb.write_acquire(&again, &space, 64, 0);
+    CHECK(again == dest);
+    CHECK_EQ(space, 64u);
+
+    // A partial commit publishes only what was written
+    for (size_t i = 0; i < 40; i++) {
+        dest[i] = static_cast<uint8_t>(i + 1);
+    }
+    rb.write_commit(40);
+    CHECK_EQ(rb.available(), 40u);
+    rb.write_commit(0);
+    CHECK_EQ(rb.available(), 40u);
+    // A commit with nothing acquired, or for more than was acquired, cannot overrun
+    rb.write_commit(8);
+    CHECK_EQ(rb.available(), 40u);
+
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    rb.receive_acquire(&data, &len, 64, 0);
+    CHECK(data == dest);
+    CHECK_EQ(len, 40u);
+    CHECK_EQ(data[39], 40u);
+    rb.receive_release();
+    // A second release with nothing acquired must not free bytes twice
+    rb.receive_release();
+    CHECK_EQ(rb.available(), 0u);
+
+    // Write offset is 40 with the whole buffer free: the region stops at the end of the
+    // storage (24 bytes), and the rest of the free space follows from the start
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK_EQ(space, 24u);
+    std::memset(dest, 0xA1, space);
+    rb.write_commit(space);
+    uint8_t* wrapped = nullptr;
+    rb.write_acquire(&wrapped, &space, 64, 0);
+    CHECK(wrapped == dest - 40);
+    CHECK_EQ(space, 40u);
+    std::memset(wrapped, 0xB2, space);
+    rb.write_commit(space);
+    CHECK_EQ(rb.available(), 64u);
+
+    // Completely full: no region with or without a wait, and the wait gives up
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK(dest == nullptr);
+    rb.write_acquire(&dest, &space, 64, 10);
+    CHECK(dest == nullptr);
+    CHECK_EQ(space, 0u);
+
+    // The consumer sees both halves in order
+    rb.receive_acquire(&data, &len, 64, 0);
+    CHECK_EQ(len, 24u);
+    CHECK_EQ(data[0], 0xA1u);
+    rb.receive_release();
+    rb.receive_acquire(&data, &len, 64, 0);
+    CHECK_EQ(len, 40u);
+    CHECK_EQ(data[0], 0xB2u);
+
+    // reset() discards buffered data and any outstanding view, and rewinds to the start
+    CHECK(rb.reset());
+    CHECK_EQ(rb.available(), 0u);
+    rb.receive_release();
+    CHECK_EQ(rb.available(), 0u);
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK_EQ(space, 64u);
+
+    rb.release();
+    CHECK(!rb.allocated());
+    CHECK_EQ(rb.available(), 0u);
+    const uint8_t byte = 0;
+    CHECK_EQ(rb.write(&byte, 1, 0), 0u);
+    return true;
+}
+
+static bool test_ring_buffer_threaded_zero_copy() {
+    // Same stress as above, but the producer fills acquired regions in place and
+    // the buffer size is odd so wraps land on every alignment. A consumer that is
+    // usually faster than the producer keeps both sides going to sleep and waking
+    // each other, which is the hand-off a lost wake-up would stall.
+    static constexpr size_t TOTAL = 256 * 1024;
+    static constexpr size_t RB_SIZE = 1021;
+
+    RingBuffer rb;
+    CHECK(rb.create(RB_SIZE));
+
+    std::atomic<bool> producer_failed{false};
+    std::thread producer([&]() {
+        uint32_t lcg = 0xBADC0DE;
+        uint32_t chunk_rng = 7;
+        size_t sent = 0;
+        uint64_t deadline = now_ms() + 30000;
+        while (sent < TOTAL && now_ms() < deadline) {
+            chunk_rng = chunk_rng * 1103515245U + 12345U;
+            size_t want = std::min<size_t>(1 + (chunk_rng >> 16) % 700, TOTAL - sent);
+            uint8_t* dest = nullptr;
+            size_t space = 0;
+            rb.write_acquire(&dest, &space, want, 100);
+            if (dest == nullptr) {
+                continue;
+            }
+            // Commit less than was offered now and then, as a short socket read would
+            size_t fill = (chunk_rng & 1U) ? space : (space + 1) / 2;
+            for (size_t i = 0; i < fill; i++) {
+                lcg = lcg * 1103515245U + 12345U;
+                dest[i] = static_cast<uint8_t>(lcg >> 16);
+            }
+            rb.write_commit(fill);
+            sent += fill;
+        }
+        if (sent != TOTAL) {
+            producer_failed.store(true);
+        }
+    });
+
+    uint32_t lcg = 0xBADC0DE;
+    size_t received = 0;
+    bool mismatch = false;
+    uint64_t started = now_ms();
+    uint64_t deadline = started + 30000;
+    while (received < TOTAL && now_ms() < deadline) {
+        const uint8_t* data = nullptr;
+        size_t len = 0;
+        rb.receive_acquire(&data, &len, 333, 100);
+        if (data == nullptr) {
+            continue;
+        }
+        for (size_t i = 0; i < len; i++) {
+            lcg = lcg * 1103515245U + 12345U;
+            if (data[i] != static_cast<uint8_t>(lcg >> 16)) {
+                mismatch = true;
+                break;
+            }
+        }
+        received += len;
+        rb.receive_release();
+        if (mismatch) {
+            break;
+        }
+    }
+    uint64_t elapsed = now_ms() - started;
+    producer.join();
+
+    CHECK(!producer_failed.load());
+    CHECK(!mismatch);
+    CHECK_EQ(received, TOTAL);
+    CHECK_EQ(rb.available(), 0u);
+    // A missed wake-up loses no data: the sleeper just sits out its full 100 ms timeout
+    // and then finds the bytes. So it only shows up as time. With working wake-ups this
+    // transfer takes well under a second even under sanitizers; with the wake-ups removed
+    // it takes over 20 s.
+    CHECK(elapsed < 8000);
     return true;
 }
 
@@ -1308,6 +1486,8 @@ static const TestCase TESTS[] = {
     {"transfer_buffer", test_transfer_buffer},
     {"ring_buffer_basic", test_ring_buffer_basic},
     {"ring_buffer_threaded", test_ring_buffer_threaded},
+    {"ring_buffer_write_acquire", test_ring_buffer_write_acquire},
+    {"ring_buffer_threaded_zero_copy", test_ring_buffer_threaded_zero_copy},
     {"event_flags", test_event_flags},
     {"play_buffer_validation", test_play_buffer_validation},
     {"play_buffer_passthrough", test_play_buffer_passthrough},

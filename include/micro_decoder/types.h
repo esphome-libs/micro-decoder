@@ -257,8 +257,9 @@ struct DecoderConfig {
     /// @brief Size of the ring buffer between reader and decoder threads (bytes)
     size_t ring_buffer_size{static_cast<size_t>(48) * 1024};  // NOLINT(readability-magic-numbers)
 
-    /// @brief Size of the HTTP read buffer (AudioReader) and output staging buffer
-    /// (AudioDecoder) in bytes. The decoder may reallocate its copy larger if needed.
+    /// @brief Size of the decoder's output staging buffer in bytes
+    /// The decoder may reallocate it larger if needed. The reader has no staging buffer of
+    /// its own: HTTP data is read directly into the ring buffer.
     size_t transfer_buffer_size{8192};  // NOLINT(readability-magic-numbers)
 
     /// @brief Timeout for one connect and header-fetch attempt, in milliseconds

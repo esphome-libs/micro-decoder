@@ -87,6 +87,8 @@ set(DECODER_TESTS
     transfer_buffer
     ring_buffer_basic
     ring_buffer_threaded
+    ring_buffer_write_acquire
+    ring_buffer_threaded_zero_copy
     event_flags
     play_buffer_validation
     play_buffer_passthrough

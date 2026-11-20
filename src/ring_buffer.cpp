@@ -14,62 +14,194 @@
 
 #include "ring_buffer.h"
 
+#include <algorithm>
+#include <cstring>
+
 namespace micro_decoder {
+
+// ============================================================================
+// Static constants
+// ============================================================================
+
+/// @brief Set by the producer to wake a consumer waiting for data
+static constexpr uint32_t FLAG_DATA = (1U << 0);
+/// @brief Set by the consumer to wake a producer waiting for space
+static constexpr uint32_t FLAG_SPACE = (1U << 1);
+
+// Sleeping and waking
+//
+// The side that finds nothing to do raises its "waiting" flag and then looks at the other
+// side's index once more before it sleeps. The other side publishes its index and then looks
+// at that "waiting" flag. All four of those accesses are sequentially consistent, so at
+// least one side sees the other: either the sleeper notices the new index and does not
+// sleep, or the publisher notices the sleeper and sets its wake-up bit. Everything else
+// uses the cheaper acquire/release orderings.
+//
+// A wake-up bit can still arrive late, after the sleeper it was meant for has moved on, and
+// cut a later wait short. That is why the acquire calls may return empty-handed before their
+// timeout; it never loses data.
 
 // ============================================================================
 // RingBuffer
 // ============================================================================
 
 bool RingBuffer::create(size_t size) {
-    // Tear down before allocating, not after: allocate() frees the old storage before it tries
-    // for the new one, so an SPSC left standing here would point at freed memory if that fails
-    this->spsc_.destroy();
+    this->release();
+    if (size == 0) {
+        return false;
+    }
+    if (!this->flags_created_) {
+        // cppcheck-suppress knownConditionTrueFalse  // always true on host, can fail on ESP
+        if (!this->flags_.create()) {
+            return false;
+        }
+        this->flags_created_ = true;
+    }
     if (!this->storage_.allocate(size)) {
         return false;
     }
-    // cppcheck-suppress knownConditionTrueFalse  // always true on host, can fail on ESP
-    if (!this->spsc_.create(size, this->storage_.data())) {
-        // Leave nothing half-built behind: allocated() reports storage, so keeping the
-        // storage here would make a failed create() look like a usable ring buffer
-        this->release();
-        return false;
-    }
-    return true;
-}
-
-bool RingBuffer::reset() {
-    if (!this->storage_) {
-        return false;
-    }
-    // Rebuilding is how the underlying ring buffer is emptied; there is no cheaper reset
-    this->spsc_.destroy();
-    // cppcheck-suppress knownConditionTrueFalse  // always true on host, can fail on ESP
-    if (!this->spsc_.create(this->storage_.size(), this->storage_.data())) {
-        // Same invariant as create(): never leave storage behind that allocated() would
-        // report as a usable ring buffer
-        this->release();
-        return false;
-    }
+    this->size_ = size;
     return true;
 }
 
 void RingBuffer::release() {
-    // Tear the ring buffer down before freeing the storage it points at
-    this->spsc_.destroy();
+    this->reset();
+    this->size_ = 0;
     this->storage_.release();
 }
 
+bool RingBuffer::reset() {
+    if (this->size_ == 0) {
+        return false;
+    }
+    this->acquired_len_ = 0;
+    this->write_acquired_len_ = 0;
+    this->read_.store(0, std::memory_order_relaxed);
+    this->write_.store(0, std::memory_order_relaxed);
+    this->reader_waiting_.store(false, std::memory_order_relaxed);
+    this->writer_waiting_.store(false, std::memory_order_relaxed);
+    this->flags_.clear(FLAG_DATA | FLAG_SPACE);
+    return true;
+}
+
+void RingBuffer::write_acquire(uint8_t** data, size_t* acquired_len, size_t max_len,
+                               uint32_t timeout_ms) {
+    *data = nullptr;
+    *acquired_len = 0;
+    this->write_acquired_len_ = 0;
+    if (this->size_ == 0) {
+        return;
+    }
+
+    size_t write_index = this->write_.load(std::memory_order_relaxed);
+    size_t free_bytes =
+        this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
+
+    if (free_bytes == 0 && timeout_ms > 0) {
+        // Drop any stale wake-up before announcing the wait, then look again before sleeping
+        this->flags_.clear(FLAG_SPACE);
+        this->writer_waiting_.store(true);
+        free_bytes = this->size_ - this->used(write_index, this->read_.load());
+        if (free_bytes == 0) {
+            this->flags_.wait(FLAG_SPACE, false, false, timeout_ms);
+            free_bytes =
+                this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
+        }
+        this->writer_waiting_.store(false, std::memory_order_relaxed);
+    }
+
+    size_t start = this->offset(write_index);
+    size_t len = std::min({free_bytes, this->size_ - start, max_len});
+    if (len > 0) {
+        *data = this->storage_.data() + start;
+        *acquired_len = len;
+        this->write_acquired_len_ = len;
+    }
+}
+
+void RingBuffer::write_commit(size_t len) {
+    // Never publish more than was handed out: an over-commit would push the index past
+    // bytes the consumer still owns
+    len = std::min(len, this->write_acquired_len_);
+    this->write_acquired_len_ = 0;
+    if (len == 0) {
+        return;
+    }
+    size_t write_index = this->write_.load(std::memory_order_relaxed);
+    this->write_.store(this->advance(write_index, len));
+    if (this->reader_waiting_.load()) {
+        this->flags_.set(FLAG_DATA);
+    }
+}
+
 size_t RingBuffer::write(const uint8_t* data, size_t len, uint32_t timeout_ms) {
-    return this->spsc_.write(data, len, timeout_ms);
+    size_t written = 0;
+    while (written < len) {
+        uint8_t* dest = nullptr;
+        size_t space = 0;
+        // Only the first region waits. A second one exists only when the free space wraps
+        // past the end of the storage, and is taken if it is already there.
+        this->write_acquire(&dest, &space, len - written, (written == 0) ? timeout_ms : 0);
+        if (space == 0) {
+            break;
+        }
+        std::memcpy(dest, data + written, space);
+        this->write_commit(space);
+        written += space;
+    }
+    return written;
 }
 
 void RingBuffer::receive_acquire(const uint8_t** data, size_t* acquired_len, size_t max_len,
                                  uint32_t timeout_ms) {
-    this->spsc_.receive_acquire(data, acquired_len, max_len, timeout_ms);
+    *data = nullptr;
+    *acquired_len = 0;
+    if (this->size_ == 0) {
+        return;
+    }
+
+    size_t read_index = this->read_.load(std::memory_order_relaxed);
+    size_t used_bytes = this->used(this->write_.load(std::memory_order_acquire), read_index);
+
+    if (used_bytes == 0 && timeout_ms > 0) {
+        // Drop any stale wake-up before announcing the wait, then look again before sleeping
+        this->flags_.clear(FLAG_DATA);
+        this->reader_waiting_.store(true);
+        used_bytes = this->used(this->write_.load(), read_index);
+        if (used_bytes == 0) {
+            this->flags_.wait(FLAG_DATA, false, false, timeout_ms);
+            used_bytes = this->used(this->write_.load(std::memory_order_acquire), read_index);
+        }
+        this->reader_waiting_.store(false, std::memory_order_relaxed);
+    }
+
+    size_t start = this->offset(read_index);
+    size_t len = std::min({used_bytes, this->size_ - start, max_len});
+    if (len > 0) {
+        *data = this->storage_.data() + start;
+        *acquired_len = len;
+        this->acquired_len_ = len;
+    }
 }
 
 void RingBuffer::receive_release() {
-    this->spsc_.receive_release();
+    if (this->acquired_len_ == 0) {
+        return;
+    }
+    size_t read_index = this->read_.load(std::memory_order_relaxed);
+    this->read_.store(this->advance(read_index, this->acquired_len_));
+    this->acquired_len_ = 0;
+    if (this->writer_waiting_.load()) {
+        this->flags_.set(FLAG_SPACE);
+    }
+}
+
+size_t RingBuffer::available() const {
+    if (this->size_ == 0) {
+        return 0;
+    }
+    return this->used(this->write_.load(std::memory_order_acquire),
+                      this->read_.load(std::memory_order_acquire));
 }
 
 }  // namespace micro_decoder
