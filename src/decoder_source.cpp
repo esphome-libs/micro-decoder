@@ -24,6 +24,7 @@
 #include "ring_buffer.h"
 
 #include <atomic>
+#include <cstdint>
 #include <string>
 
 namespace micro_decoder {
@@ -41,14 +42,29 @@ static constexpr uint32_t FLAG_COMMAND_STOP = (1U << 3);
 static constexpr uint32_t FLAG_DECODER_STARTED = (1U << 4);
 static constexpr uint32_t FLAG_DECODER_FINISHED = (1U << 5);
 static constexpr uint32_t FLAG_DECODER_FAILED = (1U << 6);
-// Set when the URL-path decoder thread exits for any reason. Unlike
+// Set when the decoder thread finishes a playback for any reason. Unlike
 // FLAG_DECODER_FAILED (consumed by pump_events on the user's thread), this flag
-// stays set until the next play_*()/stop(), so the reader cannot miss it.
+// stays set until the next play_*()/stop(), so the reader cannot miss it. stop()
+// also waits on it, so it doubles as the decoder's end-of-playback handshake.
 static constexpr uint32_t FLAG_DECODER_EXITED = (1U << 7);
+// Reader-side counterpart of FLAG_DECODER_EXITED, waited on by stop()
+static constexpr uint32_t FLAG_READER_EXITED = (1U << 8);
+// Hand a playback to a worker thread. Each worker clears its own start bit before
+// running so a persistent worker cannot pick the same playback up twice.
+static constexpr uint32_t FLAG_READER_START = (1U << 9);
+static constexpr uint32_t FLAG_DECODER_START = (1U << 10);
+// Tells the worker threads to exit. Set only by the destructor, once no playback is
+// active, and never cleared: it is the one flag that outlives a playback.
+static constexpr uint32_t FLAG_SHUTDOWN = (1U << 11);
 
+// Every per-playback flag. Cleared between playbacks; FLAG_SHUTDOWN is deliberately absent.
 static constexpr uint32_t ALL_FLAGS =
     FLAG_READER_READY | FLAG_READER_FINISHED | FLAG_READER_ERROR | FLAG_COMMAND_STOP |
-    FLAG_DECODER_STARTED | FLAG_DECODER_FINISHED | FLAG_DECODER_FAILED | FLAG_DECODER_EXITED;
+    FLAG_DECODER_STARTED | FLAG_DECODER_FINISHED | FLAG_DECODER_FAILED | FLAG_DECODER_EXITED |
+    FLAG_READER_EXITED | FLAG_READER_START | FLAG_DECODER_START;
+
+// Waits with no timeout. The event flags treat this value as "forever" on every platform.
+static constexpr uint32_t WAIT_FOREVER_MS = UINT32_MAX;
 
 // ============================================================================
 // DecoderSource::Impl
@@ -62,15 +78,17 @@ struct DecoderSource::Impl {
     RingBuffer ring_buffer;
     /// @brief URL for the active URL-sourced playback
     /// Owned here rather than captured per thread so that starting a thread needs no
-    /// allocation. Only written by play_url(), which runs after both threads are joined.
+    /// allocation. Only written by play_url(), which runs after the previous playback has
+    /// finished, so no worker is reading it.
     std::string url;
 
     /// @brief Worker threads, declared last so their destructors run first
     /// Members are destroyed in reverse declaration order, so the backstop join in
     /// ~PlatformThread has to happen before the event flags, ring buffer, and URL the threads
     /// touch are gone. Everything declared after these is trivially destructible.
-    /// @note stop() still joins both explicitly; this only decides what an unjoined thread
-    /// would find still alive.
+    /// @note ~DecoderSource() stops any playback and then shuts both threads down explicitly;
+    /// this only decides what an unjoined thread would find still alive. A persistent worker
+    /// blocks until FLAG_SHUTDOWN is set, so that backstop must never be the first join.
     PlatformThread decoder_thread;
     PlatformThread reader_thread;
 
@@ -88,6 +106,14 @@ struct DecoderSource::Impl {
 
     // bool fields
     bool initialized_{false};
+    /// @brief Whether the active playback streams from this->url rather than buffer_data
+    /// Only written by play_*(), which runs after the previous playback has finished.
+    bool source_is_url_{false};
+    /// @brief Set while a worker has been handed a playback it has not yet reported done
+    /// Touched only by the caller's thread. Distinct from PlatformThread::joinable(): a
+    /// persistent worker stays joinable while idle between playbacks.
+    bool reader_active_{false};
+    bool decoder_active_{false};
     std::atomic<bool> pending_state_notification_{false};
 
     explicit Impl(const DecoderConfig& cfg)
@@ -113,7 +139,8 @@ struct DecoderSource::Impl {
     }
 
     /// @brief Frees the ring buffer unless it is configured to persist
-    /// @note All threads must be joined first; they read and write the ring buffer.
+    /// @note Both workers must have reported the playback done first; they read and write
+    /// the ring buffer.
     void release_ring_buffer() {
         if (!this->config.persistent_ring_buffer) {
             this->ring_buffer.release();
@@ -184,6 +211,79 @@ struct DecoderSource::Impl {
     }
 
     // ========================================
+    // Worker thread lifecycle
+    // ========================================
+
+    /// @brief Makes sure a reader thread exists and hands it the playback in this->url
+    /// @return false if no thread is alive and one could not be created
+    bool launch_reader() {
+        if (!this->reader_thread.joinable()) {
+            // Always in internal RAM for lwip settings compatibility
+            ThreadConfig cfg{"md_reader", this->config.reader_stack_size,
+                             this->config.reader_priority, false};
+            if (!this->reader_thread.start(cfg, &Impl::reader_entry, this)) {
+                return false;
+            }
+        }
+        this->reader_active_ = true;
+        this->event_flags.set(FLAG_READER_START);
+        return true;
+    }
+
+    /// @brief Makes sure a decoder thread exists and hands it the active playback
+    /// @return false if no thread is alive and one could not be created
+    bool launch_decoder() {
+        if (!this->decoder_thread.joinable()) {
+            ThreadConfig cfg{"md_decoder", this->config.decoder_stack_size,
+                             this->config.decoder_priority, this->config.decoder_stack_in_psram};
+            if (!this->decoder_thread.start(cfg, &Impl::decoder_entry, this)) {
+                return false;
+            }
+        }
+        this->decoder_active_ = true;
+        this->event_flags.set(FLAG_DECODER_START);
+        return true;
+    }
+
+    /// @brief Blocks until the reader has finished the playback it was handed, if any
+    /// A one-shot worker exits right after reporting, so it is joined here as well; a
+    /// persistent one goes back to waiting for the next start and is left alone.
+    void wait_reader_finished() {
+        if (!this->reader_active_) {
+            return;
+        }
+        this->event_flags.wait(FLAG_READER_EXITED, false, false, WAIT_FOREVER_MS);
+        this->reader_active_ = false;
+        if (!this->config.persistent_threads) {
+            this->reader_thread.join();
+        }
+    }
+
+    /// @brief Blocks until the decoder has finished the playback it was handed, if any
+    /// @see wait_reader_finished
+    void wait_decoder_finished() {
+        if (!this->decoder_active_) {
+            return;
+        }
+        this->event_flags.wait(FLAG_DECODER_EXITED, false, false, WAIT_FOREVER_MS);
+        this->decoder_active_ = false;
+        if (!this->config.persistent_threads) {
+            this->decoder_thread.join();
+        }
+    }
+
+    /// @brief Tells idle workers to exit and joins them
+    /// @note Only valid once no playback is active, i.e. after stop(). One-shot workers
+    /// were already joined there, so this only ever waits on persistent ones.
+    void shutdown_threads() {
+        if (this->initialized_) {
+            this->event_flags.set(FLAG_SHUTDOWN);
+        }
+        this->reader_thread.join();
+        this->decoder_thread.join();
+    }
+
+    // ========================================
     // HTTP reader thread body
     // ========================================
 
@@ -191,8 +291,26 @@ struct DecoderSource::Impl {
     /// @param arg Pointer to the owning Impl
     /// @return Always nullptr; the result is unused
     static void* reader_entry(void* arg) {
-        static_cast<Impl*>(arg)->reader_thread_func();
+        static_cast<Impl*>(arg)->reader_thread_main();
         return nullptr;
+    }
+
+    /// @brief Reader thread outer loop: one playback per start request
+    /// Runs exactly once when threads are not persistent, so stop() can join it, and
+    /// otherwise until FLAG_SHUTDOWN. The start bit is consumed before the playback runs
+    /// so that looping back cannot re-run a playback the caller has already been told is
+    /// done.
+    void reader_thread_main() {
+        do {
+            uint32_t bits = this->event_flags.wait(FLAG_READER_START | FLAG_SHUTDOWN, false, false,
+                                                   WAIT_FOREVER_MS);
+            if (bits & FLAG_SHUTDOWN) {
+                break;
+            }
+            this->event_flags.clear(FLAG_READER_START);
+            this->reader_thread_func();
+            this->event_flags.set(FLAG_READER_EXITED);
+        } while (this->config.persistent_threads);
     }
 
     /// @brief Polled by the HTTP client while it blocks connecting
@@ -252,32 +370,37 @@ struct DecoderSource::Impl {
     }
 
     // ========================================
-    // Decoder thread body (HTTP path)
+    // Decoder thread body
     // ========================================
 
-    /// @brief pthread trampoline for the URL-sourced decoder thread
+    /// @brief pthread trampoline for the decoder thread
     /// @param arg Pointer to the owning Impl
     /// @return Always nullptr; the result is unused
-    static void* decoder_url_entry(void* arg) {
-        static_cast<Impl*>(arg)->decoder_thread_func_url();
+    static void* decoder_entry(void* arg) {
+        static_cast<Impl*>(arg)->decoder_thread_main();
         return nullptr;
     }
 
-    /// @brief pthread trampoline for the buffer-sourced decoder thread
-    /// @param arg Pointer to the owning Impl
-    /// @return Always nullptr; the result is unused
-    static void* decoder_buffer_entry(void* arg) {
-        auto* impl = static_cast<Impl*>(arg);
-        impl->run_decoder_buffer(impl->buffer_data, impl->buffer_length,
-                                 impl->detected_file_type.load(std::memory_order_acquire));
-        return nullptr;
-    }
-
-    /// @brief Decoder thread entry point for URL-based playback
-    void decoder_thread_func_url() {
-        this->decode_url_stream();
-        // Signal the reader that the decoder is gone, whatever the exit reason
-        this->event_flags.set(FLAG_DECODER_EXITED);
+    /// @brief Decoder thread outer loop: one playback per start request
+    /// @see reader_thread_main for the one-shot versus persistent behaviour
+    void decoder_thread_main() {
+        do {
+            uint32_t bits = this->event_flags.wait(FLAG_DECODER_START | FLAG_SHUTDOWN, false, false,
+                                                   WAIT_FOREVER_MS);
+            if (bits & FLAG_SHUTDOWN) {
+                break;
+            }
+            this->event_flags.clear(FLAG_DECODER_START);
+            if (this->source_is_url_) {
+                this->decode_url_stream();
+            } else {
+                this->run_decoder_buffer(this->buffer_data, this->buffer_length,
+                                         this->detected_file_type.load(std::memory_order_acquire));
+            }
+            // Tells the reader the decoder is gone, whatever the exit reason, and stop()
+            // that the playback is over
+            this->event_flags.set(FLAG_DECODER_EXITED);
+        } while (this->config.persistent_threads);
     }
 
     /// @brief Waits for the reader, then runs the decode loop for URL-based playback
@@ -411,6 +534,7 @@ DecoderSource::DecoderSource(const DecoderConfig& config)
 
 DecoderSource::~DecoderSource() {
     this->stop();
+    this->impl_->shutdown_threads();
 }
 
 void DecoderSource::set_listener(DecoderListener* listener) {
@@ -445,29 +569,22 @@ bool DecoderSource::play_url(const std::string& url) {
     // Drop any type left over from a previous playback; the reader publishes the real one
     this->impl_->detected_file_type.store(AudioFileType::NONE, std::memory_order_release);
 
-    // Copy the URL before starting the reader; the thread reads it from the Impl
+    // Publish the source before handing it to the workers; they read it from the Impl
     this->impl_->url = url;
+    this->impl_->source_is_url_ = true;
 
-    // Spawn reader thread. Always in internal RAM for lwip settings compatibility
-    ThreadConfig reader_config{"md_reader", this->impl_->config.reader_stack_size,
-                               this->impl_->config.reader_priority, false};
-    if (!this->impl_->reader_thread.start(reader_config, &Impl::reader_entry, this->impl_.get())) {
+    if (!this->impl_->launch_reader()) {
         MD_LOGE(TAG, "Failed to start the reader thread");
         this->impl_->release_ring_buffer();
         this->impl_->store_state(DecoderState::FAILED);
         return false;
     }
 
-    // Spawn decoder thread
-    ThreadConfig decoder_config{"md_decoder", this->impl_->config.decoder_stack_size,
-                                this->impl_->config.decoder_priority,
-                                this->impl_->config.decoder_stack_in_psram};
-    if (!this->impl_->decoder_thread.start(decoder_config, &Impl::decoder_url_entry,
-                                           this->impl_.get())) {
+    if (!this->impl_->launch_decoder()) {
         MD_LOGE(TAG, "Failed to start the decoder thread");
-        // Unwind the reader thread that is already running
+        // Unwind the reader that is already running this playback
         this->impl_->event_flags.set(FLAG_COMMAND_STOP);
-        this->impl_->reader_thread.join();
+        this->impl_->wait_reader_finished();
         this->impl_->event_flags.clear(ALL_FLAGS);
         this->impl_->release_ring_buffer();
         this->impl_->store_state(DecoderState::FAILED);
@@ -506,17 +623,15 @@ bool DecoderSource::play_buffer(const uint8_t* data, size_t length, AudioFileTyp
     this->impl_->event_flags.clear(ALL_FLAGS);
     this->impl_->pending_state_notification_.store(false, std::memory_order_release);
 
-    // Publish the source before starting the decoder; the thread reads it from the Impl
+    // Publish the source before handing it to the decoder; the thread reads it from the Impl
     this->impl_->buffer_data = data;
     this->impl_->buffer_length = length;
     this->impl_->detected_file_type.store(type, std::memory_order_release);
+    this->impl_->source_is_url_ = false;
 
-    // Spawn decoder thread only
-    ThreadConfig decoder_config{"md_decoder", this->impl_->config.decoder_stack_size,
-                                this->impl_->config.decoder_priority,
-                                this->impl_->config.decoder_stack_in_psram};
-    if (!this->impl_->decoder_thread.start(decoder_config, &Impl::decoder_buffer_entry,
-                                           this->impl_.get())) {
+    // Decoder only: no reader is needed. A persistent reader left over from an earlier
+    // play_url() simply stays parked waiting for its next start.
+    if (!this->impl_->launch_decoder()) {
         MD_LOGE(TAG, "Failed to start the decoder thread");
         this->impl_->store_state(DecoderState::FAILED);
         return false;
@@ -537,17 +652,14 @@ void DecoderSource::stop() {
     // Signal all threads to stop
     this->impl_->event_flags.set(FLAG_COMMAND_STOP);
 
-    if (this->impl_->reader_thread.joinable()) {
-        this->impl_->reader_thread.join();
-    }
-    if (this->impl_->decoder_thread.joinable()) {
-        this->impl_->decoder_thread.join();
-    }
+    this->impl_->wait_reader_finished();
+    this->impl_->wait_decoder_finished();
 
-    // Clear all pending events; threads are done, no more will arrive
+    // Clear all pending events; the playback is over, no more will arrive. Persistent
+    // workers are parked waiting for a start bit that is cleared here too, so they stay put.
     this->impl_->event_flags.clear(ALL_FLAGS);
 
-    // Safe now that both threads are joined; nothing else touches the ring buffer
+    // Safe now that both workers have reported done; nothing else touches the ring buffer
     this->impl_->release_ring_buffer();
 
     if (current == DecoderState::PLAYING || current == DecoderState::FAILED) {

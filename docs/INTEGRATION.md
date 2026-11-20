@@ -152,6 +152,12 @@ By default the ring buffer is allocated by `play_url()` and freed by `stop()`, s
 config.persistent_ring_buffer = true;
 ```
 
+Threads follow the same pattern. By default each `play_*()` call creates the threads it needs and `stop()` joins them. Set `persistent_threads` to create each thread the first time it is needed and keep it parked between playbacks until the `DecoderSource` is destroyed. This removes the per-playback task creation and stack allocation, which on ESP-IDF is the largest transient allocation in a play/stop cycle, in exchange for holding both stacks for the object's lifetime. Codec state is still rebuilt for every playback, and `stop()` still blocks until both threads have finished with the current one:
+
+```cpp
+config.persistent_threads = true;
+```
+
 On ESP-IDF, you can also configure task priorities and stack sizes:
 
 ```cpp
@@ -277,7 +283,7 @@ Call `stop()` to abort playback and join all threads. It is safe to call `stop()
 decoder.stop();  // Blocks until reader and decoder threads have exited
 ```
 
-`stop()` also frees the ring buffer, unless `persistent_ring_buffer` is set.
+`stop()` also frees the ring buffer, unless `persistent_ring_buffer` is set. With `persistent_threads` set, `stop()` waits for both threads to finish the current playback but leaves them parked for the next one instead of joining them; only the destructor joins.
 
 How long it blocks is bounded by how quickly the threads notice the request. The reader can only check between HTTP reads, so once a stream is running the worst case is roughly `http_read_timeout_ms` against a server that has gone quiet. While a connection is still being established the bound is `http_timeout_ms` instead, since a stop is noticed between connection attempts rather than during one. Lower those values if a caller driving `loop()` from a main loop cannot tolerate the pause; `play_url()` inherits them, since it calls `stop()` first.
 
@@ -357,6 +363,7 @@ int main() {
 |---|---|---|---|
 | `ring_buffer_size` | `size_t` | `49152` (48 KB) | Ring buffer size in bytes between the reader and decoder threads. Larger values absorb more HTTP jitter at the cost of memory. |
 | `persistent_ring_buffer` | `bool` | `false` | Keep the ring buffer allocated for the lifetime of the `DecoderSource`. When `false`, `play_url()` allocates it and `stop()` frees it. When `true`, it is allocated once at construction and reused, trading the memory for moving the fragmentation-sensitive allocation to construction time. A construction-time failure is logged and `play_url()` falls back to allocating on demand. A reused buffer is emptied before each playback. Buffer playback never allocates a ring buffer either way. |
+| `persistent_threads` | `bool` | `false` | Keep the reader and decoder threads alive between playbacks. When `false`, each `play_*()` call creates the threads it needs and `stop()` joins them. When `true`, each thread is created the first time it is needed and then parks between playbacks until the `DecoderSource` is destroyed, removing the per-playback task creation and stack allocation at the cost of holding both stacks for the object's lifetime. Codec state is still rebuilt for every playback. |
 | `transfer_buffer_size` | `size_t` | `8192` (8 KB) | Size in bytes of the flat buffer the decoder stages decoded audio in before `on_audio_write()`. The decoder may grow it if a stream needs more. Also caps how many encoded bytes the decoder takes from the ring buffer at once. The reader keeps no staging buffer of its own: it hands ring buffer storage straight to the HTTP client. |
 | `http_timeout_ms` | `uint32_t` | `5000` | Timeout for one connect and header-fetch attempt, in milliseconds. A server that is slow to produce headers gets up to six attempts, so the worst case before `play_url()` fails is six times this value. On ESP-IDF each attempt is a fresh connection; on host the budget is spent waiting on one. Also bounds how long `stop()` waits while connecting, since a stop is noticed once per attempt at worst. |
 | `http_read_timeout_ms` | `uint32_t` | `500` | Maximum time a single HTTP body read may block, in milliseconds, applied once the headers have arrived. Bounds how long `stop()` waits for the reader thread while a stream is running, since it can only observe a stop request between reads. No effect on host, where reads do not block. |

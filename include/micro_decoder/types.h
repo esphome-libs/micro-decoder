@@ -303,6 +303,18 @@ struct DecoderConfig {
     /// buffer.
     bool persistent_ring_buffer{false};
 
+    /// @brief Keep the reader and decoder threads alive between playbacks
+    /// When false (the default), each play_*() call creates the threads it needs and
+    /// stop() joins them, so an idle DecoderSource holds no thread stacks. When true, a
+    /// thread is created the first time it is needed and then parks between playbacks,
+    /// waiting for the next one, until the DecoderSource is destroyed. That removes the
+    /// per-playback task creation and stack allocation, which on ESP-IDF is the largest
+    /// transient allocation in a play/stop cycle, in exchange for holding both stacks for
+    /// the object's lifetime. Playback behaviour is otherwise identical: codec state is
+    /// still built fresh for every playback, and stop() still blocks until both threads
+    /// have finished with the current one.
+    bool persistent_threads{false};
+
     // ========================================
     // ESP-IDF thread config (ignored on host)
     // ========================================

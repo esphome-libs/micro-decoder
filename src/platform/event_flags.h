@@ -87,11 +87,14 @@ public:
     /// @param bits_to_wait Bitmask of bits to wait for
     /// @param wait_all If true, waits until all bits are set; otherwise waits for any
     /// @param clear_on_exit If true, clears the waited bits before returning
-    /// @param timeout_ms Maximum time to wait in milliseconds
+    /// @param timeout_ms Maximum time to wait in milliseconds; UINT32_MAX waits indefinitely
     /// @return Bit pattern at the time the wait condition was satisfied or timed out
     uint32_t wait(uint32_t bits_to_wait, bool wait_all, bool clear_on_exit, uint32_t timeout_ms) {
+        // pdMS_TO_TICKS(UINT32_MAX) overflows TickType_t into a short wait, so map the
+        // "forever" sentinel the host implementation honours onto FreeRTOS's own
+        TickType_t ticks = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
         return xEventGroupWaitBits(this->handle_, bits_to_wait, clear_on_exit ? pdTRUE : pdFALSE,
-                                   wait_all ? pdTRUE : pdFALSE, pdMS_TO_TICKS(timeout_ms));
+                                   wait_all ? pdTRUE : pdFALSE, ticks);
     }
 
 private:

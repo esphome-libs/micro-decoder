@@ -58,6 +58,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1661,6 +1662,159 @@ struct TestCase {
     bool (*fn)();
 };
 
+// ============================================================================
+// DecoderSource: persistent threads
+// ============================================================================
+
+/// CaptureListener that also records which thread delivered each playback's audio
+class ThreadIdListener : public CaptureListener {
+public:
+    size_t on_audio_write(const uint8_t* data, size_t length, uint32_t timeout_ms) override {
+        {
+            std::lock_guard<std::mutex> lock(this->id_mtx_);
+            this->decoder_ids_.insert(std::this_thread::get_id());
+        }
+        return CaptureListener::on_audio_write(data, length, timeout_ms);
+    }
+
+    size_t distinct_decoder_threads() const {
+        std::lock_guard<std::mutex> lock(this->id_mtx_);
+        return this->decoder_ids_.size();
+    }
+
+private:
+    mutable std::mutex id_mtx_;
+    std::set<std::thread::id> decoder_ids_;
+};
+
+static bool test_persistent_threads_reuse() {
+    // With persistent_threads, one decoder thread must serve buffer and URL
+    // playbacks alike across the object's lifetime, and every playback must
+    // still come out bit-exact with its own on_stream_info.
+    DecoderConfig config;
+    config.persistent_threads = true;
+
+    std::vector<uint8_t> payload_a;
+    std::vector<uint8_t> wav_a = make_wav(2, 44100, 2048, &payload_a, 0xAAAA1111);
+    std::vector<uint8_t> payload_b;
+    std::vector<uint8_t> wav_b = make_wav(1, 8000, 1000, &payload_b, 0xBBBB2222);
+    std::vector<uint8_t> payload_url;
+    std::vector<uint8_t> wav_url = make_wav(2, 44100, 8192, &payload_url, 0xCCCC3333);
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = wav_url;
+    resp.chunk_size = 4096;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    ThreadIdListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+
+    // Buffer playback creates the decoder thread; no reader is needed yet
+    CHECK(src.play_buffer(wav_a.data(), wav_a.size(), AudioFileType::WAV));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(src.state() == DecoderState::IDLE);
+    CHECK(listener.pcm() == payload_a);
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+
+    // URL playback creates the reader and reuses the parked decoder
+    listener.reset_capture();
+    CHECK(src.play_url(server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(src.state() == DecoderState::IDLE);
+    CHECK(listener.pcm() == payload_url);
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+
+    // A second URL playback reuses both parked threads
+    listener.reset_capture();
+    CHECK(src.play_url(server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(listener.pcm() == payload_url);
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+
+    // Back to a buffer with the reader still parked from the URL playbacks
+    listener.reset_capture();
+    CHECK(src.play_buffer(wav_b.data(), wav_b.size(), AudioFileType::WAV));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(src.state() == DecoderState::IDLE);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == AudioStreamInfo(16, 1, 8000));
+    CHECK(listener.pcm() == payload_b);
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+
+    // An explicit stop() while idle must be harmless and leave the threads usable
+    src.stop();
+    listener.reset_capture();
+    CHECK(src.play_buffer(wav_a.data(), wav_a.size(), AudioFileType::WAV));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(listener.pcm() == payload_a);
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+
+    server.stop();
+    return true;
+}
+
+static bool test_persistent_threads_stop_and_destroy() {
+    // Persistent workers must still be interruptible mid-stream, must be
+    // reusable after that interruption, and must be shut down cleanly by the
+    // destructor both while idle and while playing (run under sanitizers to
+    // verify nothing leaks or races).
+    DecoderConfig config;
+    config.persistent_threads = true;
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav_header(2, 44100, 0x7FFFFFF0);  // claims a ~2 GiB payload
+    resp.infinite_pattern = make_pcm(2, 512);
+    resp.chunk_delay_ms = 1;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 2048, &payload);
+
+    {
+        CaptureListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/live")));
+        CHECK(pump_until(src, [&]() {
+            return listener.saw_state(DecoderState::PLAYING) && listener.pcm_size() > 0;
+        }));
+
+        uint64_t start = now_ms();
+        src.stop();
+        CHECK(now_ms() - start < 5000);
+        CHECK(src.state() == DecoderState::IDLE);
+
+        // The parked threads pick up the next playback
+        listener.reset_capture();
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(listener.pcm() == payload);
+        // ~DecoderSource() runs here with both threads parked
+    }
+
+    {
+        CaptureListener listener;
+        listener.max_consume = 2048;
+        listener.consume_delay_ms = 1;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/live")));
+        CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::PLAYING); }));
+        // ~DecoderSource() runs here mid-stream: stop, then shut the parked threads down
+    }
+
+    server.stop();
+    return true;
+}
+
 static const TestCase TESTS[] = {
     {"detect_content_type", test_detect_content_type},
     {"detect_url_extension", test_detect_url_extension},
@@ -1686,6 +1840,8 @@ static const TestCase TESTS[] = {
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_reader_stops_on_decoder_exit", test_play_url_reader_stops_on_decoder_exit},
+    {"persistent_threads_reuse", test_persistent_threads_reuse},
+    {"persistent_threads_stop_and_destroy", test_persistent_threads_stop_and_destroy},
 };
 
 int main(int argc, char* argv[]) {
