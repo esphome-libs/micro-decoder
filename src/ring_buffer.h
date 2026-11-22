@@ -108,10 +108,17 @@ public:
     /// @brief Makes the producer's wait for space end early
     /// A write_acquire() that is asleep returns promptly, and if none is, the next one that
     /// would sleep returns at once instead. Either way it returns whatever region exists,
-    /// possibly none. This lets the consumer get the producer's attention while the buffer
-    /// is full, for example to have it act on a request posted elsewhere; the producer is
-    /// expected to check for that request whenever write_acquire() returns.
-    /// @note Safe to call from any thread. A no-op when nothing is allocated.
+    /// possibly none. This lets another thread get the producer's attention while the
+    /// buffer is full, for example to have it act on a request posted elsewhere.
+    ///
+    /// The request itself is the caller's to deliver: post it first, through an event flag
+    /// or a sequentially consistent atomic, then call this. The producer must check for it
+    /// every time write_acquire() returns. Posted any more weakly, the producer can look
+    /// before the request is visible and not look again until its wait times out.
+    /// @note May be called from any thread while the buffer is in use, but must not
+    /// overlap create() or release(). If it overlaps reset(), the wake-up may survive the
+    /// reset and cut one later wait short; finish it before letting reset() run to avoid
+    /// that. A no-op when nothing is allocated.
     void wake_writer();
 
     /// @brief Copies up to len bytes into the ring buffer

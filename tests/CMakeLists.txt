@@ -100,6 +100,7 @@ set(DECODER_TESTS
     play_buffer_failure_and_reuse
     destructor_while_playing
     play_url_stream
+    play_url_small_ring_buffer
     play_url_extension_fallback
     play_url_error_states
     play_url_stop_mid_stream

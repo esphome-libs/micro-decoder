@@ -94,7 +94,7 @@ public:
     /// @return true on successful connection
     bool start_url(const std::string& url);
 
-    /// @brief Reads a chunk of data directly into the ring buffer
+    /// @brief Has the HTTP client read a chunk of data into the ring buffer's storage
     /// @note Call in a loop until the return value is not READING.
     /// @return Current reader state after this iteration
     AudioReaderState run();

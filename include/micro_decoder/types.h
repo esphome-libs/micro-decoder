@@ -259,7 +259,8 @@ struct DecoderConfig {
 
     /// @brief Size of the decoder's output staging buffer in bytes
     /// The decoder may reallocate it larger if needed. The reader has no staging buffer of
-    /// its own: HTTP data is read directly into the ring buffer.
+    /// its own: the HTTP client writes into the ring buffer with no intermediate copy made
+    /// by microDecoder.
     size_t transfer_buffer_size{8192};  // NOLINT(readability-magic-numbers)
 
     /// @brief Timeout for one connect and header-fetch attempt, in milliseconds
@@ -280,7 +281,8 @@ struct DecoderConfig {
     /// @brief Maximum time to block in on_audio_write() per call (milliseconds)
     uint32_t audio_write_timeout_ms{25};  // NOLINT(readability-magic-numbers)
 
-    /// @brief Maximum time the reader blocks writing to the ring buffer per call (milliseconds)
+    /// @brief Maximum time the reader waits per call for free space in the ring buffer
+    /// (milliseconds). Also how long it backs off when the HTTP client has no data yet.
     uint32_t reader_write_timeout_ms{25};  // NOLINT(readability-magic-numbers)
 
     /// @brief Size of the ESP-IDF HTTP client receive buffer in bytes (ESP-IDF only)

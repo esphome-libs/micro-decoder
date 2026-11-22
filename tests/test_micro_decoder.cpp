@@ -1033,6 +1033,16 @@ static bool test_ring_buffer_wake_writer() {
 
     // Nothing was written or freed along the way
     CHECK_EQ(rb.available(), 64u);
+
+    // reset() drops a pending request along with the data: after refilling, the wait
+    // runs its full course instead of being cut short by a request from before the reset
+    rb.wake_writer();
+    CHECK(rb.reset());
+    CHECK_EQ(rb.write(fill, 64, 0), 64u);
+    start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(dest == nullptr);
     return true;
 }
 
@@ -1044,6 +1054,8 @@ static bool test_ring_buffer_reset_between_live_threads() {
     static constexpr uint32_t FLAG_FLUSH = 1U << 0;      // consumer -> producer: stop and flush
     static constexpr uint32_t FLAG_RESTARTED = 1U << 1;  // producer -> consumer: flushed
     static constexpr uint32_t FLAG_QUIT = 1U << 2;
+    // consumer -> producer: done touching the ring, wake_writer() included
+    static constexpr uint32_t FLAG_QUIESCED = 1U << 3;
     static constexpr size_t ROUNDS = 40;
 
     RingBuffer rb;
@@ -1061,16 +1073,18 @@ static bool test_ring_buffer_reset_between_live_threads() {
                 return;
             }
             if (bits & FLAG_FLUSH) {
-                // Between calls, holding nothing: the safe point
+                // Between calls, holding nothing: the safe point. Wait until the consumer
+                // has finished its wake_writer() too, so the wake-up cannot outlive the reset.
+                flags.wait(FLAG_QUIESCED, false, false, 5000);
                 rb.reset();
                 round.store(static_cast<uint8_t>(round.load() + 1));
-                flags.clear(FLAG_FLUSH);
+                flags.clear(FLAG_FLUSH | FLAG_QUIESCED);
                 flags.set(FLAG_RESTARTED);
                 continue;
             }
             uint8_t* dest = nullptr;
             size_t space = 0;
-            rb.write_acquire(&dest, &space, 48, 1000);
+            rb.write_acquire(&dest, &space, 48, 3000);
             if (dest == nullptr) {
                 continue;  // full or woken; go look at the flags again
             }
@@ -1105,10 +1119,11 @@ static bool test_ring_buffer_reset_between_live_threads() {
         uint64_t start = now_ms();
         flags.set(FLAG_FLUSH);
         rb.wake_writer();
+        flags.set(FLAG_QUIESCED);
         uint32_t bits = flags.wait(FLAG_RESTARTED, false, true, 5000);
         ok = ok && ((bits & FLAG_RESTARTED) != 0);
-        // Without the wake-up the producer would sit out its 1 s wait for space
-        ok = ok && (now_ms() - start < 500);
+        // Without the wake-up the producer would sit out its 3 s wait for space
+        ok = ok && (now_ms() - start < 2000);
     }
 
     flags.set(FLAG_QUIT);
@@ -1439,6 +1454,45 @@ static bool test_play_url_stream() {
            check_play_url_stream("audio/vnd.wave; codec=1");
 }
 
+static bool test_play_url_small_ring_buffer() {
+    // A ring buffer far smaller than the stream, with a slow listener, keeps the ring
+    // full and makes the reader's reads land on every wrap alignment: the HTTP client
+    // writes into short regions at the end of the storage, and the reader spends most of
+    // its time waiting for space. The payload must still arrive bit-exact.
+    DecoderConfig config;
+    config.ring_buffer_size = 1021;
+    config.http_rx_buffer_size = 300;
+    config.transfer_buffer_size = 512;
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 8192, &payload);
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = wav;
+    resp.chunk_size = 777;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    listener.max_consume = 333;
+    listener.consume_delay_ms = 1;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(src.state() == DecoderState::IDLE);
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), payload.size());
+    CHECK(pcm == payload);
+
+    src.stop();
+    server.stop();
+    return true;
+}
+
 static bool test_play_url_extension_fallback() {
     // No Content-Type header at all: the file type must come from the URL
     // extension.
@@ -1631,6 +1685,7 @@ static const TestCase TESTS[] = {
     {"play_buffer_failure_and_reuse", test_play_buffer_failure_and_reuse},
     {"destructor_while_playing", test_destructor_while_playing},
     {"play_url_stream", test_play_url_stream},
+    {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},

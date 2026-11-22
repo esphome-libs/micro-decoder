@@ -15,7 +15,7 @@ DecoderSource          -- public entry point (pImpl)
     └── DecoderListener::on_audio_write()  -- caller-supplied callback
 ```
 
-**Data flow (HTTP):** `HttpClient -> RingBuffer -> AudioDecoder -> DecoderListener` (the HTTP client reads directly into ring buffer storage)
+**Data flow (HTTP):** `HttpClient -> RingBuffer -> AudioDecoder -> DecoderListener` (the HTTP client writes into ring buffer storage; microDecoder makes no intermediate copy)
 
 **Data flow (buffer):** `const uint8_t* -> AudioDecoder -> DecoderListener`
 
