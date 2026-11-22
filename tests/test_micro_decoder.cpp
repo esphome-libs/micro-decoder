@@ -986,6 +986,138 @@ static bool test_ring_buffer_threaded_zero_copy() {
     return true;
 }
 
+static bool test_ring_buffer_wake_writer() {
+    // The consumer can cut the producer's wait for space short without freeing any,
+    // which is how it gets the producer's attention while the buffer is full.
+    RingBuffer rb;
+
+    // Nothing allocated: a no-op
+    rb.wake_writer();
+
+    CHECK(rb.create(64));
+    const uint8_t fill[64] = {0};
+    CHECK_EQ(rb.write(fill, 64, 0), 64u);
+
+    // Requested before the producer waits: the next wait returns at once, empty-handed
+    rb.wake_writer();
+    uint8_t* dest = nullptr;
+    size_t space = 0;
+    uint64_t start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 5000);
+    CHECK(now_ms() - start < 1000);
+    CHECK(dest == nullptr);
+    CHECK_EQ(space, 0u);
+
+    // The request was used up: the following wait runs its full course
+    start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(dest == nullptr);
+
+    // Requested while the producer is already asleep
+    std::atomic<uint64_t> waited_ms{0};
+    std::atomic<bool> got_space{true};
+    std::thread producer([&]() {
+        uint8_t* d = nullptr;
+        size_t n = 0;
+        uint64_t t = now_ms();
+        rb.write_acquire(&d, &n, 16, 5000);
+        waited_ms.store(now_ms() - t);
+        got_space.store(d != nullptr);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    rb.wake_writer();
+    producer.join();
+    CHECK(waited_ms.load() < 2000);
+    CHECK(!got_space.load());
+
+    // Nothing was written or freed along the way
+    CHECK_EQ(rb.available(), 64u);
+    return true;
+}
+
+static bool test_ring_buffer_reset_between_live_threads() {
+    // A seek flushes the buffer while both threads are alive: the consumer asks, the
+    // producer stops at a safe point, the buffer is reset, and the producer restarts from
+    // a new position. The event flags are the hand-off that reset() itself relies on;
+    // ThreadSanitizer checks that they are enough.
+    static constexpr uint32_t FLAG_FLUSH = 1U << 0;      // consumer -> producer: stop and flush
+    static constexpr uint32_t FLAG_RESTARTED = 1U << 1;  // producer -> consumer: flushed
+    static constexpr uint32_t FLAG_QUIT = 1U << 2;
+    static constexpr size_t ROUNDS = 40;
+
+    RingBuffer rb;
+    CHECK(rb.create(256));
+    EventFlags flags;
+    CHECK(flags.create());
+
+    // Each round's stream is a run of one byte value, so a byte from before a flush
+    // showing up after it is unmistakable
+    std::atomic<uint8_t> round{0};
+    std::thread producer([&]() {
+        while (true) {
+            uint32_t bits = flags.get();
+            if (bits & FLAG_QUIT) {
+                return;
+            }
+            if (bits & FLAG_FLUSH) {
+                // Between calls, holding nothing: the safe point
+                rb.reset();
+                round.store(static_cast<uint8_t>(round.load() + 1));
+                flags.clear(FLAG_FLUSH);
+                flags.set(FLAG_RESTARTED);
+                continue;
+            }
+            uint8_t* dest = nullptr;
+            size_t space = 0;
+            rb.write_acquire(&dest, &space, 48, 1000);
+            if (dest == nullptr) {
+                continue;  // full or woken; go look at the flags again
+            }
+            std::memset(dest, round.load(), space);
+            rb.write_commit(space);
+        }
+    });
+
+    bool ok = true;
+    for (size_t i = 0; i < ROUNDS && ok; i++) {
+        // Read some of this round, usually until the producer has filled the buffer and
+        // gone to sleep waiting for space
+        size_t seen = 0;
+        while (seen < 300 && ok) {
+            const uint8_t* data = nullptr;
+            size_t len = 0;
+            rb.receive_acquire(&data, &len, 64, 1000);
+            if (data == nullptr) {
+                ok = false;
+                break;
+            }
+            for (size_t k = 0; k < len; k++) {
+                ok = ok && (data[k] == static_cast<uint8_t>(i));
+            }
+            seen += len;
+            rb.receive_release();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        // Ask for the flush with no view outstanding, wake the producer in case it is
+        // asleep on a full buffer, and touch the ring again only once it has answered
+        uint64_t start = now_ms();
+        flags.set(FLAG_FLUSH);
+        rb.wake_writer();
+        uint32_t bits = flags.wait(FLAG_RESTARTED, false, true, 5000);
+        ok = ok && ((bits & FLAG_RESTARTED) != 0);
+        // Without the wake-up the producer would sit out its 1 s wait for space
+        ok = ok && (now_ms() - start < 500);
+    }
+
+    flags.set(FLAG_QUIT);
+    rb.wake_writer();
+    producer.join();
+    CHECK(ok);
+    return true;
+}
+
 // ============================================================================
 // EventFlags (host implementation)
 // ============================================================================
@@ -1488,6 +1620,8 @@ static const TestCase TESTS[] = {
     {"ring_buffer_threaded", test_ring_buffer_threaded},
     {"ring_buffer_write_acquire", test_ring_buffer_write_acquire},
     {"ring_buffer_threaded_zero_copy", test_ring_buffer_threaded_zero_copy},
+    {"ring_buffer_wake_writer", test_ring_buffer_wake_writer},
+    {"ring_buffer_reset_between_live_threads", test_ring_buffer_reset_between_live_threads},
     {"event_flags", test_event_flags},
     {"play_buffer_validation", test_play_buffer_validation},
     {"play_buffer_passthrough", test_play_buffer_passthrough},

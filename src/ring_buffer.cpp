@@ -80,6 +80,7 @@ bool RingBuffer::reset() {
     this->write_.store(0, std::memory_order_relaxed);
     this->reader_waiting_.store(false, std::memory_order_relaxed);
     this->writer_waiting_.store(false, std::memory_order_relaxed);
+    this->writer_wake_requested_.store(false, std::memory_order_relaxed);
     this->flags_.clear(FLAG_DATA | FLAG_SPACE);
     return true;
 }
@@ -102,8 +103,13 @@ void RingBuffer::write_acquire(uint8_t** data, size_t* acquired_len, size_t max_
         this->flags_.clear(FLAG_SPACE);
         this->writer_waiting_.store(true);
         free_bytes = this->size_ - this->used(write_index, this->read_.load());
-        if (free_bytes == 0) {
+        if (this->writer_wake_requested_.load()) {
+            // Asked not to sleep. Checked after the wake-up bit was dropped above, so a
+            // request that arrives from here on finds the bit clear and sets it again.
+            this->writer_wake_requested_.store(false);
+        } else if (free_bytes == 0) {
             this->flags_.wait(FLAG_SPACE, false, false, timeout_ms);
+            this->writer_wake_requested_.store(false);
             free_bytes =
                 this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
         }
@@ -117,6 +123,16 @@ void RingBuffer::write_acquire(uint8_t** data, size_t* acquired_len, size_t max_
         *acquired_len = len;
         this->write_acquired_len_ = len;
     }
+}
+
+void RingBuffer::wake_writer() {
+    if (this->size_ == 0) {
+        return;
+    }
+    // The request first, then the bit: a producer that has already checked for the request
+    // has also already dropped the bit, so this set is the one it will wait on
+    this->writer_wake_requested_.store(true);
+    this->flags_.set(FLAG_SPACE);
 }
 
 void RingBuffer::write_commit(size_t len) {

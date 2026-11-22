@@ -72,8 +72,14 @@ public:
     void release();
 
     /// @brief Discards any buffered data, keeping the existing storage
-    /// @note No reader or writer may be active. Use between playbacks when the storage is
-    /// reused, so leftover bytes are not served to the next consumer.
+    /// Use between playbacks when the storage is reused, or to flush the stream when the
+    /// producer is about to restart from a different position.
+    /// @note Neither side may be inside a call or hold a view, and the producer must not be
+    /// between a write_acquire() and its write_commit(). The threads themselves may stay
+    /// alive: reset() may run on either of them, or on a third, as long as each side's
+    /// last call before it and first call after it are separated from it by a
+    /// synchronizing hand-off such as an event flag. That hand-off is what makes the
+    /// rewound state visible to the other thread; reset() does not provide it.
     /// @return true if the ring buffer is ready for use, false if nothing is allocated
     bool reset();
 
@@ -98,6 +104,15 @@ public:
     /// @note Producer thread only.
     /// @param len Number of bytes written. Clamped to the acquired length; zero is a no-op.
     void write_commit(size_t len);
+
+    /// @brief Makes the producer's wait for space end early
+    /// A write_acquire() that is asleep returns promptly, and if none is, the next one that
+    /// would sleep returns at once instead. Either way it returns whatever region exists,
+    /// possibly none. This lets the consumer get the producer's attention while the buffer
+    /// is full, for example to have it act on a request posted elsewhere; the producer is
+    /// expected to check for that request whenever write_acquire() returns.
+    /// @note Safe to call from any thread. A no-op when nothing is allocated.
+    void wake_writer();
 
     /// @brief Copies up to len bytes into the ring buffer
     /// @note Producer thread only.
@@ -177,6 +192,10 @@ private:
     bool flags_created_{false};
     /// @brief Set while the consumer may be asleep waiting for data
     std::atomic<bool> reader_waiting_{false};
+    /// @brief Set by wake_writer() and cleared by the write_acquire() it cuts short
+    /// Outlives the wake-up bit, which write_acquire() drops before sleeping, so a wake-up
+    /// requested just before the producer goes to sleep is not lost.
+    std::atomic<bool> writer_wake_requested_{false};
     /// @brief Set while the producer may be asleep waiting for space
     std::atomic<bool> writer_waiting_{false};
 };
