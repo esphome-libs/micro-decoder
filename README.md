@@ -9,7 +9,7 @@ C++ audio decoding library for ESP32 and host platforms. Reads audio from HTTP/H
 
 ## Features
 
-- **HTTP/HTTPS streaming:** automatic format detection from Content-Type headers and URL extensions
+- **HTTP/HTTPS streaming:** automatic format detection from Content-Type headers, URL extensions, and the stream's first bytes
 - **FLAC, MP3, Opus, Vorbis, and WAV:** decoding via the microFLAC, microMP3, microOpus, microVorbis, and microWAV libraries (individually toggleable)
 - **Cross-platform:** ESP-IDF (ESP32) and host (macOS/Linux)
 - **Callback-driven PCM delivery:** backpressure support via blocking writes with configurable timeouts
@@ -91,7 +91,7 @@ See the [Integration Guide](docs/INTEGRATION.md) for configuration, threading, a
 
 ## Testing
 
-The orchestration layer is covered by a ctest suite (`tests/`): file-type detection from Content-Type and URL, the transfer/ring buffer plumbing, event-flag semantics, and the DecoderSource lifecycle on both playback paths (state machine, listener contracts, backpressure, stop and failure handling). The `play_url()` tests run against a local loopback HTTP server; WAV pass-through provides a bit-exact end-to-end reference, so no fixture files are needed. Codec decode math is validated in each codec's own repository.
+The orchestration layer is covered by a ctest suite (`tests/`): file-type detection from Content-Type, URL, and content, the transfer/ring buffer plumbing, event-flag semantics, and the DecoderSource lifecycle on both playback paths (state machine, listener contracts, backpressure, stop and failure handling). The `play_url()` tests run against a local loopback HTTP server; WAV pass-through provides a bit-exact end-to-end reference, so no fixture files are needed. Codec decode math is validated in each codec's own repository.
 
 ```bash
 cd tests

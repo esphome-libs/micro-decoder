@@ -208,6 +208,123 @@ AudioFileType detect_audio_file_type(const char* content_type, const char* url) 
     return type_from_url_extension(url);
 }
 
+// An Ogg page starts with a 27-byte header; byte 26 holds the segment count and
+// the segment table follows, so the first packet begins at 27 + segment count.
+static constexpr size_t OGG_PAGE_HEADER_SIZE = 27;
+static constexpr size_t OGG_SEGMENT_COUNT_OFFSET = 26;
+
+/// @brief Classifies an Ogg stream by the codec magic of the first packet
+/// Requires the buffer to reach far enough into the first packet to read the
+/// magic; returns NONE otherwise (never reads past data + length).
+static AudioFileType type_from_ogg_first_packet(const uint8_t* data, size_t length) {
+    if (length < OGG_PAGE_HEADER_SIZE) {
+        return AudioFileType::NONE;
+    }
+    size_t packet_offset = OGG_PAGE_HEADER_SIZE + data[OGG_SEGMENT_COUNT_OFFSET];
+
+    [[maybe_unused]] auto packet_is = [&](const char* magic, size_t magic_length) -> bool {
+        return length >= packet_offset + magic_length &&
+               memcmp(data + packet_offset, magic, magic_length) == 0;
+    };
+
+    // First-packet magics per codec: FLAC ("\x7fFLAC"), Opus ("OpusHead"),
+    // Vorbis ("\x01vorbis"). micro-flac decodes the Ogg container natively,
+    // so Ogg-encapsulated FLAC maps to FLAC.
+#ifdef MICRO_DECODER_CODEC_FLAC
+    if (packet_is("\x7f"
+                  "FLAC",
+                  5)) {
+        return AudioFileType::FLAC;
+    }
+#endif
+#ifdef MICRO_DECODER_CODEC_OPUS
+    if (packet_is("OpusHead", 8)) {
+        return AudioFileType::OPUS;
+    }
+#endif
+#ifdef MICRO_DECODER_CODEC_VORBIS
+    if (packet_is("\x01vorbis", 7)) {
+        return AudioFileType::VORBIS;
+    }
+#endif
+    return AudioFileType::NONE;
+}
+
+/// @brief Returns true if the first bytes form a plausible MP3 frame header
+/// The 11-bit frame sync alone is false-positive-prone, so the header fields are
+/// validated: the layer must be Layer III (the only one micro-mp3 decodes), and the
+/// version, bitrate index, and sample-rate index must be non-reserved values.
+static bool is_mpeg_frame_header(const uint8_t* data, size_t length) {
+    static constexpr size_t MPEG_HEADER_MIN_LENGTH = 3;
+    static constexpr uint8_t SYNC_BYTE0 = 0xFF;
+    static constexpr uint8_t SYNC_BYTE1_MASK = 0xE0;  // top 3 bits complete the 11-bit sync
+    static constexpr uint8_t FIELD_MASK_2BIT = 0x03;
+    static constexpr uint8_t VERSION_RESERVED = 0x01;
+    static constexpr uint8_t LAYER_III = 0x01;
+    static constexpr uint8_t BITRATE_INDEX_INVALID = 0x0F;
+    static constexpr uint8_t SAMPLE_RATE_INDEX_RESERVED = 0x03;
+
+    if (length < MPEG_HEADER_MIN_LENGTH) {
+        return false;
+    }
+    if (data[0] != SYNC_BYTE0 || (data[1] & SYNC_BYTE1_MASK) != SYNC_BYTE1_MASK) {
+        return false;
+    }
+    uint8_t version = (data[1] >> 3) & FIELD_MASK_2BIT;
+    uint8_t layer = (data[1] >> 1) & FIELD_MASK_2BIT;
+    uint8_t bitrate_index = (data[2] >> 4);
+    uint8_t sample_rate_index = (data[2] >> 2) & FIELD_MASK_2BIT;
+    return version != VERSION_RESERVED && layer == LAYER_III &&
+           bitrate_index != BITRATE_INDEX_INVALID &&
+           sample_rate_index != SAMPLE_RATE_INDEX_RESERVED;
+}
+
+AudioFileType detect_audio_file_type_from_content(const uint8_t* data, size_t length) {
+    if (data == nullptr || length == 0) {
+        return AudioFileType::NONE;
+    }
+
+    // FLAC: native stream marker
+    if (length >= 4 && memcmp(data, "fLaC", 4) == 0) {
+#ifdef MICRO_DECODER_CODEC_FLAC
+        return AudioFileType::FLAC;
+#else
+        return AudioFileType::NONE;
+#endif
+    }
+
+    // Ogg container: FLAC, Opus, or Vorbis depending on the first packet.
+    // An "OggS" match is definitive for the container, so an unrecognized or
+    // truncated first packet is NONE rather than falling through to MP3.
+    if (length >= 4 && memcmp(data, "OggS", 4) == 0) {
+        return type_from_ogg_first_packet(data, length);
+    }
+
+    // WAV: RIFF container with a WAVE form type at offset 8
+    static constexpr size_t RIFF_WAVE_MIN_LENGTH = 12;
+    static constexpr size_t WAVE_FORM_TYPE_OFFSET = 8;
+    if (length >= RIFF_WAVE_MIN_LENGTH && memcmp(data, "RIFF", 4) == 0 &&
+        memcmp(data + WAVE_FORM_TYPE_OFFSET, "WAVE", 4) == 0) {
+#ifdef MICRO_DECODER_CODEC_WAV
+        return AudioFileType::WAV;
+#else
+        return AudioFileType::NONE;
+#endif
+    }
+
+    // MP3 is checked after every other signature: even validated, a bare frame
+    // sync is the weakest magic here
+    if ((length >= 3 && memcmp(data, "ID3", 3) == 0) || is_mpeg_frame_header(data, length)) {
+#ifdef MICRO_DECODER_CODEC_MP3
+        return AudioFileType::MP3;
+#else
+        return AudioFileType::NONE;
+#endif
+    }
+
+    return AudioFileType::NONE;
+}
+
 // ============================================================================
 // AudioStreamInfo
 // ============================================================================
