@@ -1948,28 +1948,33 @@ static bool test_play_url_slow_sniff() {
 
 static bool test_play_url_sniff_stops_at_match() {
     // The sniff stops as soon as the bytes so far identify the format, rather than
-    // waiting for its whole 64-byte window. Here the first chunk is a WAV header plus a
-    // few bytes of audio (48 bytes), and the next one comes 2 s later: playback must
-    // start without waiting for it.
+    // waiting for its whole 64-byte window. The server sends a WAV header plus four bytes
+    // of audio (48 bytes) and then holds the connection open, and the sniff's own timeout
+    // is ten minutes, so only the early stop lets playback start: without it, this test
+    // waits out pump_until() instead. Nothing here is checked against a clock.
     std::vector<uint8_t> payload;
-    std::vector<uint8_t> wav = make_wav(1, 8000, 64, &payload);
+    std::vector<uint8_t> wav = make_wav(1, 8000, 2, &payload);
+    CHECK_EQ(wav.size(), 48u);
 
     TestHttpServer::Response resp;
     resp.content_type = "application/octet-stream";
     resp.body = wav;
-    resp.chunk_size = 48;
-    resp.chunk_delay_ms = 2000;
+    resp.stall_after_body = true;
     TestHttpServer server;
     CHECK(server.start(resp));
 
+    DecoderConfig config;
+    config.http_timeout_ms = 600000;  // ten minutes
     CaptureListener listener;
-    DecoderSource src;
+    DecoderSource src(config);
     src.set_listener(&listener);
-    uint64_t start = now_ms();
     CHECK(src.play_url(server.url("/live")));
     CHECK(pump_until(
-        src, [&]() { return listener.saw_state(DecoderState::PLAYING); }, 5000));
-    CHECK(now_ms() - start < 1000);
+        src, [&]() { return listener.saw_state(DecoderState::PLAYING); }, 60000));
+    // The sniffed bytes reach the decoder as ordinary stream data
+    CHECK(pump_until(
+        src, [&]() { return listener.pcm_size() == payload.size(); }, 60000));
+    CHECK(listener.pcm() == payload);
 
     src.stop();
     server.stop();
