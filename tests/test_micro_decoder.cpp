@@ -39,6 +39,7 @@
 #include "micro_decoder/types.h"
 
 // Internal headers (tests link the static library and poke its internals)
+#include "audio_reader.h"
 #include "md_transfer_buffer.h"
 #include "platform/event_flags.h"
 #include "ring_buffer.h"
@@ -322,6 +323,9 @@ public:
         std::vector<uint8_t> infinite_pattern;  // non-empty: after body, loop this forever
         size_t chunk_size{0};                   // 0: send everything in one call
         uint32_t chunk_delay_ms{0};
+        // After the body, hold the connection open without sending anything more until
+        // stop(). No Content-Length is sent, so the client cannot tell the body has ended.
+        bool stall_after_body{false};
     };
 
     ~TestHttpServer() {
@@ -462,7 +466,7 @@ private:
         if (!resp.content_type.empty()) {
             head += "Content-Type: " + resp.content_type + "\r\n";
         }
-        if (!endless) {
+        if (!endless && !resp.stall_after_body) {
             head += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
         }
         head += "Connection: close\r\n\r\n";
@@ -482,6 +486,11 @@ private:
             if (resp.chunk_delay_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(resp.chunk_delay_ms));
             }
+        }
+
+        // Stalled tail: nothing more is sent, but the connection stays open until stop()
+        while (resp.stall_after_body && this->running_.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
         // Endless tail: keep streaming until the client disconnects or stop()
@@ -1846,7 +1855,9 @@ static bool test_play_url_content_sniff() {
 
     // The sniff reads into the ring buffer itself. A ring_buffer_size below the minimum is
     // raised to MIN_RING_BUFFER_SIZE so the sniff window still fits, and a persistent ring
-    // buffer reset after a previous playback must sniff just as well.
+    // buffer reset after a previous playback must sniff just as well. The requested 8 bytes
+    // are fewer than the 12 the WAV signature needs, so without the raise this
+    // generic-typed stream could not be identified and would fail.
     {
         TestHttpServer::Response resp;
         resp.content_type = "application/octet-stream";
@@ -1856,7 +1867,7 @@ static bool test_play_url_content_sniff() {
         CHECK(server.start(resp));
 
         DecoderConfig config;
-        config.ring_buffer_size = 16;
+        config.ring_buffer_size = 8;
         config.persistent_ring_buffer = true;
         CaptureListener listener;
         DecoderSource src(config);
@@ -1956,11 +1967,117 @@ static bool test_play_url_sniff_stops_at_match() {
     src.set_listener(&listener);
     uint64_t start = now_ms();
     CHECK(src.play_url(server.url("/live")));
-    CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::PLAYING); }, 5000));
+    CHECK(pump_until(
+        src, [&]() { return listener.saw_state(DecoderState::PLAYING); }, 5000));
     CHECK(now_ms() - start < 1000);
 
     src.stop();
     server.stop();
+    return true;
+}
+
+static bool test_reader_sniff_cancel() {
+    // A stop has to be able to cut the sniff short. The server sends one byte that matches
+    // no signature and then holds the connection open, and the sniff's own timeout is ten
+    // minutes, so only the cancel check can end start_url(): without it, this test hangs
+    // until the ctest timeout rather than failing on a clock.
+    //
+    // The reader sets file_type() from the headers after open() returns and before it
+    // sniffs, so a cancel that waits for file_type() to be set always lands in the sniff
+    // loop, never in the connect phase. It fires on the second sniff-phase check, after at
+    // least one read.
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = {0xA5};
+    resp.stall_after_body = true;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    RingBuffer ring;
+    CHECK(ring.create(MIN_RING_BUFFER_SIZE));
+    static constexpr uint32_t TEN_MINUTES_MS = 600000;
+    AudioReader reader(TEN_MINUTES_MS, 500, 25, 2048, "micro-decoder-test", "");
+    reader.set_sink(&ring);
+
+    struct CancelState {
+        AudioReader* reader;
+        int sniff_checks;
+    };
+    CancelState state{&reader, 0};
+    reader.set_cancel_check(
+        [](void* context) -> bool {
+            auto* st = static_cast<CancelState*>(context);
+            if (st->reader->file_type() == AudioFileType::NONE) {
+                return false;  // still connecting
+            }
+            return ++st->sniff_checks >= 2;
+        },
+        &state);
+
+    // Cancelled mid-sniff with nothing recognized: the header type stands
+    CHECK(reader.start_url(server.url("/live")));
+    CHECK_EQ(state.sniff_checks, 2);
+    CHECK(reader.file_type() == AudioFileType::WAV);
+
+    server.stop();
+    return true;
+}
+
+static bool test_play_url_sniff_timeout() {
+    // When the first bytes stop arriving, the sniff gives up after http_timeout_ms without
+    // progress and goes by the headers. The server sends one byte that matches no
+    // signature and then holds the connection open, so that timeout is the only way the
+    // sniff can end. Nothing here is checked against a clock.
+
+    // Generic Content-Type: nothing identifies the format, so the playback fails, without
+    // ever reaching PLAYING
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "application/octet-stream";
+        resp.body = {0xA5};
+        resp.stall_after_body = true;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        DecoderConfig config;
+        config.http_timeout_ms = 300;
+        CaptureListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/live")));
+        CHECK(pump_until(
+            src, [&]() { return listener.saw_state(DecoderState::FAILED); }, 60000));
+        CHECK(!listener.saw_state(DecoderState::PLAYING));
+        src.stop();
+        server.stop();
+    }
+
+    // Known Content-Type: the inconclusive sniff keeps the header type, so the decoder
+    // starts. The default http_timeout_ms keeps the connect budget the same as every other
+    // play_url() test here.
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/wav";
+        resp.body = {0xA5};
+        resp.stall_after_body = true;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/live")));
+        CHECK(pump_until(
+            src,
+            [&]() {
+                return listener.saw_state(DecoderState::PLAYING) ||
+                       listener.saw_state(DecoderState::FAILED);
+            },
+            60000));
+        CHECK(listener.saw_state(DecoderState::PLAYING));
+        src.stop();
+        server.stop();
+    }
     return true;
 }
 
@@ -2430,6 +2547,8 @@ static const TestCase TESTS[] = {
     {"play_url_content_sniff", test_play_url_content_sniff},
     {"play_url_slow_sniff", test_play_url_slow_sniff},
     {"play_url_sniff_stops_at_match", test_play_url_sniff_stops_at_match},
+    {"reader_sniff_cancel", test_reader_sniff_cancel},
+    {"play_url_sniff_timeout", test_play_url_sniff_timeout},
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_stop_with_full_ring_buffer", test_play_url_stop_with_full_ring_buffer},
