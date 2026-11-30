@@ -16,6 +16,9 @@
 
 #include "platform/logging.h"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
 #include <utility>
 
 namespace micro_decoder {
@@ -31,6 +34,15 @@ static constexpr const char* TAG = "micro_decoder.audio_reader";
 /// costs an extra run() call per receive buffer, while guessing high would let one read
 /// block for several read timeouts.
 static constexpr size_t DEFAULT_RX_BUFFER_SIZE = 512;
+
+// Poll interval while waiting for sniffable body bytes from a slow server
+static constexpr uint32_t SNIFF_POLL_MS = 5;
+
+static uint64_t now_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
 
 // ============================================================================
 // AudioReader
@@ -74,8 +86,24 @@ bool AudioReader::start_url(const std::string& url) {
     this->file_type_ = detect_audio_file_type(
         resp.content_type.empty() ? nullptr : resp.content_type.c_str(), url.c_str());
 
+    // Check the stream's first bytes as well, and let a conclusive result win. Headers can
+    // only guess: audio/ogg names a container, not the codec inside it, servers mislabel
+    // streams, and a URL extension can contradict the Content-Type. Every signature is
+    // specific enough that a correctly labelled stream never matches a different format.
+    // An inconclusive sniff keeps the header result; that covers MP3 radio, which a
+    // listener usually joins mid-frame, with no tag or frame header at the start.
+    AudioFileType sniffed = this->sniff_content();
+    if (sniffed != AudioFileType::NONE) {
+        if (this->file_type_ != AudioFileType::NONE && this->file_type_ != sniffed) {
+            MD_LOGD(TAG, "Content is %s, overriding %s from the headers",
+                    audio_file_type_to_string(sniffed),
+                    audio_file_type_to_string(this->file_type_));
+        }
+        this->file_type_ = sniffed;
+    }
+
     if (this->file_type_ == AudioFileType::NONE) {
-        MD_LOGE(TAG, "Could not determine audio file type from URL or Content-Type");
+        MD_LOGE(TAG, "Could not determine audio file type from URL, Content-Type, or content");
         this->client_->close();
         return false;
     }
@@ -84,6 +112,75 @@ bool AudioReader::start_url(const std::string& url) {
 
     MD_LOGI(TAG, "Streaming %s (%s)", url.c_str(), audio_file_type_to_string(this->file_type_));
     return true;
+}
+
+AudioFileType AudioReader::sniff_content() {
+    // A playback starts with an empty ring buffer, so the first write_acquire() hands out
+    // one contiguous region of up to DETECT_CONTENT_RECOMMENDED_BYTES (the ring buffer is
+    // never smaller; see MIN_RING_BUFFER_SIZE). The first body bytes are read straight into
+    // it and sniffed there, then committed: they reach the decoder as ordinary stream data,
+    // with no staging buffer and no copy. Nothing consumes them early, since the decoder
+    // only starts reading once start_url() has returned.
+    //
+    // Loop until the format is recognized, the region is full, EOF (streams shorter than
+    // the region are sniffed as-is), a read error, or timeout. Stopping at the first match
+    // is safe because every signature is decided by the bytes it has already seen: a
+    // longer prefix never changes the answer. Any read progress resets the timeout so
+    // trickling servers are not cut off.
+    if (this->ring_buffer_ == nullptr) {
+        return AudioFileType::NONE;
+    }
+    uint8_t* region = nullptr;
+    size_t region_len = 0;
+    this->ring_buffer_->write_acquire(&region, &region_len, DETECT_CONTENT_RECOMMENDED_BYTES, 0);
+
+    size_t staged = 0;
+    AudioFileType sniffed = AudioFileType::NONE;
+    uint64_t deadline = now_ms() + this->request_.connect_timeout_ms;
+
+    while (staged < region_len) {
+        // Sniffing runs inside start_url(), so the caller is still blocked in play_url() or
+        // waiting on stop(). Honour the same cancellation hook the connect phase uses rather
+        // than making them wait out the whole sniff budget.
+        if (this->request_.cancel_check != nullptr &&
+            this->request_.cancel_check(this->request_.cancel_context)) {
+            MD_LOGD(TAG, "Cancelled while sniffing content");
+            break;
+        }
+
+        // Bounded like run()'s read: the HTTP client keeps issuing socket reads until the
+        // request is filled, so a larger ask could block for several read timeouts and
+        // delay both the cancel check and the deadline below.
+        size_t space = std::min(region_len - staged, this->max_read_size_);
+        int received = this->client_->read(region + staged, space);
+        if (received < 0) {
+            MD_LOGW(TAG, "HTTP read error while sniffing content");
+            break;
+        }
+        if (received > 0) {
+            staged += static_cast<size_t>(received);
+            sniffed = detect_audio_file_type_from_content(region, staged);
+            if (sniffed != AudioFileType::NONE) {
+                break;
+            }
+            deadline = now_ms() + this->request_.connect_timeout_ms;
+            continue;
+        }
+        // received == 0: end of stream or no data yet
+        if (this->client_->is_complete()) {
+            break;
+        }
+        if (now_ms() >= deadline) {
+            MD_LOGW(TAG, "Timed out reading content to sniff");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(SNIFF_POLL_MS));
+    }
+
+    // Publish whatever was read, even if detection failed and start_url() is about to give
+    // up: the ring buffer is reset before its next use anyway
+    this->ring_buffer_->write_commit(staged);
+    return sniffed;
 }
 
 AudioReaderState AudioReader::run() {

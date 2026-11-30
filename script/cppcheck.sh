@@ -28,7 +28,24 @@ cd "$ROOT_DIR"
 #
 # examples/ compiles against ESP-IDF headers cppcheck can't see; that only
 # shallows the analysis of those files, it doesn't produce false positives.
+#
+# The file list comes from git (tracked plus untracked-but-not-ignored), not a
+# directory walk: local build trees such as tests/build-local/_deps hold
+# thousands of fetched codec sources, and a hand-kept -i list never keeps up
+# with every build directory name.
+#
+# decode_benchmark/src/main.cpp is skipped: it includes ~130k lines of
+# embedded audio arrays (test_audio_*.h), which took ~2 minutes to tokenize
+# and still parse even with -i / --config-exclude. Every API it calls also
+# has a caller in tests/ or host_examples/, so unusedFunction loses nothing.
+git ls-files --cached --others --exclude-standard -- \
+    'src/*.c' 'src/*.cpp' \
+    'host_examples/*.c' 'host_examples/*.cpp' \
+    'tests/*.c' 'tests/*.cpp' \
+    'examples/*.c' 'examples/*.cpp' \
+    ':!examples/decode_benchmark/src/main.cpp' |
 cppcheck \
+    --file-list=- \
     --enable=warning,style,unusedFunction \
     --std=c++17 \
     --inline-suppr \
@@ -37,19 +54,8 @@ cppcheck \
     --suppress=missingIncludeSystem \
     --suppress=missingInclude \
     --suppress=useStlAlgorithm \
-    -i build \
-    -i tests/build \
-    -i host_examples/basic_player/build \
-    -i examples/decode_benchmark/.pio \
-    -i examples/decode_benchmark/managed_components \
-    -i examples/decode_benchmark_esp_audio_codec/.pio \
-    -i examples/decode_benchmark_esp_audio_codec/managed_components \
     -I include \
     -I src \
-    -I host_examples/common \
-    src \
-    host_examples \
-    tests \
-    examples
+    -I host_examples/common
 
 echo "cppcheck passed"

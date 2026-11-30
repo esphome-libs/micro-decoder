@@ -36,7 +36,7 @@ src/
   audio_reader.{h,cpp}   - HTTP → RingBuffer
   ring_buffer.{h,cpp}    - SPSC byte ring buffer; owns storage, zero-copy on both sides, no lock to move data
   md_transfer_buffer.{h,cpp} - flat staging buffer with start-pointer + length cursors (decoder output)
-  types.cpp              - AudioStreamInfo, detect_audio_file_type, audio_file_type_to_string
+  types.cpp              - AudioStreamInfo, detect_audio_file_type{,_from_content}, audio_file_type_to_string
   platform/
     logging.h            - MD_LOG{E,W,I,D} → ESP_LOG* or fprintf
     memory.h             - platform_malloc/free + PlatformBuffer RAII

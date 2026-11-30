@@ -80,6 +80,31 @@ const char* audio_file_type_to_string(AudioFileType file_type);
 /// @return Detected AudioFileType, or AudioFileType::NONE if unrecognized
 AudioFileType detect_audio_file_type(const char* content_type, const char* url);
 
+/// @brief Recommended number of leading stream bytes for reliable content detection
+/// Every signature detect_audio_file_type_from_content() recognizes fits well within
+/// this size, including an Ogg page header with a typical single-entry segment table
+/// followed by the first packet's codec magic. Fewer bytes may still detect (a bare
+/// magic needs as little as 3); pathological Ogg pages with very large segment tables
+/// may need more, in which case detection returns AudioFileType::NONE rather than
+/// guessing.
+inline constexpr size_t DETECT_CONTENT_RECOMMENDED_BYTES = 64;
+
+/// @brief Detect audio file type from the leading bytes of the stream itself
+/// Recognizes, in alphabetical codec order: FLAC (native "fLaC" marker or
+/// Ogg-encapsulated), MP3 (ID3 tag or validated MPEG audio frame sync), Opus
+/// (Ogg page with an "OpusHead" first packet), Vorbis (Ogg page with a
+/// "\x01vorbis" first packet), and WAV (RIFF/WAVE). Complements
+/// detect_audio_file_type(): content is authoritative where headers can only
+/// guess (e.g. audio/ogg does not identify the codec inside the container).
+/// @note Returns AudioFileType::NONE for formats whose codec is compiled out
+/// (disabled via MICRO_DECODER_CODEC_* defines).
+/// @param data Pointer to the first bytes of the audio stream
+/// @param length Number of valid bytes at data; DETECT_CONTENT_RECOMMENDED_BYTES
+/// is enough for a reliable result. Never reads past data + length.
+/// @return Detected AudioFileType, or AudioFileType::NONE if unrecognized or if
+/// length is too short to identify a format unambiguously
+AudioFileType detect_audio_file_type_from_content(const uint8_t* data, size_t length);
+
 // ============================================================================
 // AudioStreamInfo
 // ============================================================================
@@ -237,6 +262,14 @@ public:
 // DecoderConfig
 // ============================================================================
 
+/// @brief Smallest ring buffer DecoderSource uses, in bytes
+/// A smaller DecoderConfig::ring_buffer_size is raised to this. The floor keeps the
+/// first DETECT_CONTENT_RECOMMENDED_BYTES of a stream in one contiguous region of the
+/// ring buffer, where play_url() sniffs them to detect the format.
+inline constexpr size_t MIN_RING_BUFFER_SIZE = 512;
+static_assert(MIN_RING_BUFFER_SIZE >= DETECT_CONTENT_RECOMMENDED_BYTES,
+              "the ring buffer must hold the content-detection window");
+
 /// @brief Configuration for DecoderSource
 struct DecoderConfig {
     /// @brief HTTP User-Agent header value sent with streaming requests.
@@ -255,6 +288,7 @@ struct DecoderConfig {
     std::string http_ca_certificate;
 
     /// @brief Size of the ring buffer between reader and decoder threads (bytes)
+    /// Values below MIN_RING_BUFFER_SIZE are raised to it.
     size_t ring_buffer_size{static_cast<size_t>(48) * 1024};  // NOLINT(readability-magic-numbers)
 
     /// @brief Size of the decoder's output staging buffer in bytes

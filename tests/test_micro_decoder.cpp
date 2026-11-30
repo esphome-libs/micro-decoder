@@ -39,6 +39,7 @@
 #include "micro_decoder/types.h"
 
 // Internal headers (tests link the static library and poke its internals)
+#include "audio_reader.h"
 #include "md_transfer_buffer.h"
 #include "platform/event_flags.h"
 #include "ring_buffer.h"
@@ -155,6 +156,48 @@ static std::vector<uint8_t> make_wav(uint8_t channels, uint32_t sample_rate, siz
         *payload_out = std::move(payload);
     }
     return wav;
+}
+
+// ============================================================================
+// Ogg synthesis
+// ============================================================================
+
+// Minimal Ogg page: 27-byte header plus a one-entry segment table lacing the
+// whole first packet (all packets used here are shorter than 255 bytes)
+static std::vector<uint8_t> make_ogg_page(const std::vector<uint8_t>& first_packet) {
+    std::vector<uint8_t> page;
+    page.insert(page.end(), {'O', 'g', 'g', 'S'});
+    page.push_back(0);              // stream structure version
+    page.push_back(0x02);           // header type: beginning of stream
+    page.insert(page.end(), 8, 0);  // granule position
+    push_u32le(page, 0x1D0DECAF);   // serial number
+    push_u32le(page, 0);            // page sequence number
+    push_u32le(page, 0);            // CRC (not validated by detection)
+    page.push_back(1);              // segment count
+    page.push_back(static_cast<uint8_t>(first_packet.size()));  // lacing value
+    page.insert(page.end(), first_packet.begin(), first_packet.end());
+    return page;
+}
+
+// First packets per codec: FLAC, Opus, Vorbis
+static std::vector<uint8_t> ogg_flac_packet() {
+    return {0x7F, 'F', 'L', 'A', 'C', 1, 0, 0, 1, 'f', 'L', 'a', 'C'};
+}
+
+static std::vector<uint8_t> opus_head_packet() {
+    return {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0};
+}
+
+static std::vector<uint8_t> vorbis_id_packet() {
+    return {0x01, 'v', 'o', 'r', 'b', 'i', 's', 0, 0, 0, 0, 2};
+}
+
+// Runs content detection on an exact-size heap copy of the first n bytes so the
+// sanitizer build catches any read past the provided length
+static AudioFileType detect_prefix(const std::vector<uint8_t>& bytes, size_t n) {
+    n = std::min(n, bytes.size());
+    std::vector<uint8_t> copy(bytes.begin(), bytes.begin() + static_cast<ptrdiff_t>(n));
+    return detect_audio_file_type_from_content(copy.data(), copy.size());
 }
 
 // ============================================================================
@@ -280,6 +323,9 @@ public:
         std::vector<uint8_t> infinite_pattern;  // non-empty: after body, loop this forever
         size_t chunk_size{0};                   // 0: send everything in one call
         uint32_t chunk_delay_ms{0};
+        // After the body, hold the connection open without sending anything more until
+        // stop(). No Content-Length is sent, so the client cannot tell the body has ended.
+        bool stall_after_body{false};
         bool keep_alive{false};  // serve further requests on the connection instead of closing
     };
 
@@ -445,7 +491,7 @@ private:
         if (!resp.content_type.empty()) {
             head += "Content-Type: " + resp.content_type + "\r\n";
         }
-        if (!endless) {
+        if (!endless && !resp.stall_after_body) {
             head += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
         }
         head += resp.keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
@@ -465,6 +511,11 @@ private:
             if (resp.chunk_delay_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(resp.chunk_delay_ms));
             }
+        }
+
+        // Stalled tail: nothing more is sent, but the connection stays open until stop()
+        while (resp.stall_after_body && this->running_.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
         // Endless tail: keep streaming until the client disconnects or stop()
@@ -613,6 +664,154 @@ static bool test_detect_url_extension() {
             return false;
         }
     }
+    return true;
+}
+
+static bool test_detect_content_signatures() {
+    // Positive detection per codec from minimal synthetic headers:
+    // FLAC, MP3, Opus, Vorbis, WAV
+
+    // FLAC: native marker followed by a STREAMINFO block header
+    std::vector<uint8_t> flac = {'f', 'L', 'a', 'C', 0x00, 0x00, 0x00, 0x22};
+    CHECK(detect_audio_file_type_from_content(flac.data(), flac.size()) == AudioFileType::FLAC);
+    CHECK(detect_prefix(flac, 4) == AudioFileType::FLAC);  // marker alone suffices
+
+    // FLAC: Ogg-encapsulated (first packet begins \x7fFLAC)
+    std::vector<uint8_t> ogg_flac = make_ogg_page(ogg_flac_packet());
+    CHECK(detect_audio_file_type_from_content(ogg_flac.data(), ogg_flac.size()) ==
+          AudioFileType::FLAC);
+
+    // MP3: ID3v2 tag
+    std::vector<uint8_t> id3 = {'I', 'D', '3', 4, 0, 0, 0, 0, 0x02, 0x00};
+    CHECK(detect_audio_file_type_from_content(id3.data(), id3.size()) == AudioFileType::MP3);
+    CHECK(detect_prefix(id3, 3) == AudioFileType::MP3);
+
+    // MP3: bare frame sync with valid header fields (MPEG1 Layer III,
+    // 128 kbps, 44.1 kHz)
+    std::vector<uint8_t> mp3 = {0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00};
+    CHECK(detect_audio_file_type_from_content(mp3.data(), mp3.size()) == AudioFileType::MP3);
+    CHECK(detect_prefix(mp3, 3) == AudioFileType::MP3);
+
+    // Opus: Ogg page whose first packet begins OpusHead
+    std::vector<uint8_t> opus = make_ogg_page(opus_head_packet());
+    CHECK(detect_audio_file_type_from_content(opus.data(), opus.size()) == AudioFileType::OPUS);
+
+    // Vorbis: Ogg page whose first packet begins \x01vorbis
+    std::vector<uint8_t> vorbis = make_ogg_page(vorbis_id_packet());
+    CHECK(detect_audio_file_type_from_content(vorbis.data(), vorbis.size()) ==
+          AudioFileType::VORBIS);
+
+    // WAV: RIFF/WAVE, header alone and a full file
+    std::vector<uint8_t> wav_header = make_wav_header(2, 44100, 1000);
+    CHECK(detect_audio_file_type_from_content(wav_header.data(), wav_header.size()) ==
+          AudioFileType::WAV);
+    std::vector<uint8_t> wav = make_wav(1, 16000, 64);
+    CHECK(detect_audio_file_type_from_content(wav.data(), wav.size()) == AudioFileType::WAV);
+
+    // The recommended byte count covers every signature above
+    CHECK(ogg_flac.size() <= DETECT_CONTENT_RECOMMENDED_BYTES);
+    CHECK(opus.size() <= DETECT_CONTENT_RECOMMENDED_BYTES);
+    CHECK(vorbis.size() <= DETECT_CONTENT_RECOMMENDED_BYTES);
+    return true;
+}
+
+static bool test_detect_content_short_buffers() {
+    // Null and empty input
+    CHECK(detect_audio_file_type_from_content(nullptr, 0) == AudioFileType::NONE);
+    CHECK(detect_audio_file_type_from_content(nullptr, 16) == AudioFileType::NONE);
+
+    // WAV needs RIFF + WAVE: every prefix short of 12 bytes is NONE
+    std::vector<uint8_t> wav = make_wav(1, 8000, 16);
+    for (size_t n = 0; n <= 4; n++) {
+        CHECK(detect_prefix(wav, n) == AudioFileType::NONE);
+    }
+    CHECK(detect_prefix(wav, 11) == AudioFileType::NONE);
+    CHECK(detect_prefix(wav, 12) == AudioFileType::WAV);
+
+    // FLAC marker cut short
+    std::vector<uint8_t> flac = {'f', 'L', 'a', 'C'};
+    CHECK(detect_prefix(flac, 3) == AudioFileType::NONE);
+
+    // MP3: ID3 cut short; frame sync without its validated header byte
+    std::vector<uint8_t> id3 = {'I', 'D', '3'};
+    CHECK(detect_prefix(id3, 2) == AudioFileType::NONE);
+    std::vector<uint8_t> sync = {0xFF, 0xFB};
+    CHECK(detect_audio_file_type_from_content(sync.data(), sync.size()) == AudioFileType::NONE);
+
+    // Ogg page truncated at every interesting boundary: inside the magic,
+    // before the segment count, inside the segment table, inside the first
+    // packet's codec magic. The packet payload starts at 28 (27-byte header
+    // plus the single lacing value).
+    std::vector<uint8_t> opus = make_ogg_page(opus_head_packet());
+    for (size_t n = 0; n <= 4; n++) {
+        CHECK(detect_prefix(opus, n) == AudioFileType::NONE);
+    }
+    CHECK(detect_prefix(opus, 26) == AudioFileType::NONE);
+    CHECK(detect_prefix(opus, 27) == AudioFileType::NONE);
+    CHECK(detect_prefix(opus, 28 + 4) == AudioFileType::NONE);   // "Opus" only
+    CHECK(detect_prefix(opus, 28 + 8) == AudioFileType::OPUS);   // full magic
+
+    // Header claiming a 200-entry segment table but truncated inside it
+    std::vector<uint8_t> truncated(opus.begin(), opus.begin() + 27);
+    truncated[26] = 200;
+    truncated.insert(truncated.end(), 3, 0);
+    CHECK(detect_audio_file_type_from_content(truncated.data(), truncated.size()) ==
+          AudioFileType::NONE);
+    return true;
+}
+
+static bool test_detect_content_false_positives() {
+    // Plain ASCII, including the classic real-world case of an M3U playlist
+    const char* m3u = "#EXTM3U\nhttp://radio.example/real-stream\n";
+    CHECK(detect_audio_file_type_from_content(reinterpret_cast<const uint8_t*>(m3u),
+                                              std::strlen(m3u)) == AudioFileType::NONE);
+    const char* text = "The quick brown fox jumps over the lazy dog.";
+    CHECK(detect_audio_file_type_from_content(reinterpret_cast<const uint8_t*>(text),
+                                              std::strlen(text)) == AudioFileType::NONE);
+
+    // Arbitrary bytes: LCG noise whose first byte matches no magic, and the
+    // 0xA5 fill pattern the pipeline failure tests feed the decoder
+    std::vector<uint8_t> noise;
+    uint32_t lcg = 0xDEADBEEF;
+    for (size_t i = 0; i < 64; i++) {
+        lcg = lcg * 1103515245U + 12345U;
+        noise.push_back(static_cast<uint8_t>(lcg >> 16));
+    }
+    noise[0] = 0x00;
+    CHECK(detect_audio_file_type_from_content(noise.data(), noise.size()) == AudioFileType::NONE);
+    std::vector<uint8_t> fill(64, 0xA5);
+    CHECK(detect_audio_file_type_from_content(fill.data(), fill.size()) == AudioFileType::NONE);
+
+    // 0xFF not followed by the remaining 3 sync bits
+    std::vector<uint8_t> no_sync = {0xFF, 0x00, 0x90, 0x00};
+    CHECK(detect_audio_file_type_from_content(no_sync.data(), no_sync.size()) ==
+          AudioFileType::NONE);
+    std::vector<uint8_t> almost_sync = {0xFF, 0xDF, 0x90, 0x00};  // top bits 110
+    CHECK(detect_audio_file_type_from_content(almost_sync.data(), almost_sync.size()) ==
+          AudioFileType::NONE);
+
+    // Valid sync but each MPEG header field reserved/invalid in turn
+    std::vector<uint8_t> bad_version = {0xFF, 0xEB, 0x90, 0x00};
+    CHECK(detect_audio_file_type_from_content(bad_version.data(), bad_version.size()) ==
+          AudioFileType::NONE);
+    std::vector<uint8_t> bad_layer = {0xFF, 0xF9, 0x90, 0x00};
+    CHECK(detect_audio_file_type_from_content(bad_layer.data(), bad_layer.size()) ==
+          AudioFileType::NONE);
+    // A valid MPEG-1 Layer II header: real MPEG audio, but not decodable as MP3
+    std::vector<uint8_t> layer_ii = {0xFF, 0xFD, 0x90, 0x00};
+    CHECK(detect_audio_file_type_from_content(layer_ii.data(), layer_ii.size()) ==
+          AudioFileType::NONE);
+    std::vector<uint8_t> bad_bitrate = {0xFF, 0xFB, 0xF0, 0x00};
+    CHECK(detect_audio_file_type_from_content(bad_bitrate.data(), bad_bitrate.size()) ==
+          AudioFileType::NONE);
+    std::vector<uint8_t> bad_sample_rate = {0xFF, 0xFB, 0x9C, 0x00};
+    CHECK(detect_audio_file_type_from_content(bad_sample_rate.data(), bad_sample_rate.size()) ==
+          AudioFileType::NONE);
+
+    // Ogg page whose first packet is no supported codec
+    std::vector<uint8_t> unknown = make_ogg_page({'j', 'u', 'n', 'k', 'j', 'u', 'n', 'k'});
+    CHECK(detect_audio_file_type_from_content(unknown.data(), unknown.size()) ==
+          AudioFileType::NONE);
     return true;
 }
 
@@ -1248,6 +1447,43 @@ static bool test_play_buffer_passthrough() {
     return true;
 }
 
+static bool test_play_buffer_autodetect() {
+    // The WAV pass-through round trip, driven through the auto-detect overload:
+    // no AudioFileType supplied, the content identifies itself
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 4096, &payload);
+
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+
+    CHECK(src.play_buffer(wav.data(), wav.size()));
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK_EQ(listener.states.size(), 2u);
+    CHECK(listener.states[0] == DecoderState::PLAYING);
+    CHECK(listener.states[1] == DecoderState::IDLE);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == AudioStreamInfo(16, 2, 44100));
+    CHECK(listener.pcm() == payload);
+
+    // Undetectable content: rejected synchronously, no state change, no
+    // callbacks on a later loop()
+    listener.reset_capture();
+    std::vector<uint8_t> garbage(512, 0xA5);
+    CHECK(!src.play_buffer(garbage.data(), garbage.size()));
+    CHECK(!src.play_buffer(nullptr, 16));
+    CHECK(!src.play_buffer(wav.data(), 0));
+    CHECK(src.state() == DecoderState::IDLE);
+    for (int i = 0; i < 10; i++) {
+        src.loop();
+    }
+    CHECK(listener.states.empty());
+    CHECK_EQ(listener.pcm_size(), 0u);
+    return true;
+}
+
 static bool test_play_buffer_backpressure() {
     // A listener that accepts only a sliver per call forces the decoder to
     // retry with the unconsumed remainder; output must still be bit-exact.
@@ -1541,6 +1777,339 @@ static bool test_play_url_extension_fallback() {
 
     src.stop();
     server.stop();
+    return true;
+}
+
+static bool test_play_url_content_sniff() {
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload);
+
+    // Generic Content-Type and an extensionless URL: only the body bytes can
+    // identify the format. Trickled in tiny chunks so the sniff has to loop
+    // waiting for enough bytes.
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "application/octet-stream";
+        resp.body = wav;
+        resp.chunk_size = 7;
+        resp.chunk_delay_ms = 1;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_to_completion(src, listener));
+
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(src.state() == DecoderState::IDLE);
+        CHECK(listener.pcm() == payload);
+        src.stop();
+        server.stop();
+    }
+
+    // Headers claim Ogg (audio/ogg with no codec parameter is assumed Vorbis)
+    // but the body is WAV: the conclusive sniff must override the header guess.
+    // This is the same precedence that routes audio/ogg Opus streams to the
+    // Opus decoder instead of the Vorbis one.
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/ogg";
+        resp.body = wav;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_to_completion(src, listener));
+
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(src.state() == DecoderState::IDLE);
+        CHECK(listener.pcm() == payload);
+        src.stop();
+        server.stop();
+    }
+
+    // A Content-Type naming a different known format: the content still wins, so a
+    // mislabelled stream (here WAV served as audio/mpeg) reaches the right decoder
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/mpeg";
+        resp.body = wav;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/stream.mp3")));
+        CHECK(pump_to_completion(src, listener));
+
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(listener.pcm() == payload);
+        src.stop();
+        server.stop();
+    }
+
+    // Stream shorter than the recommended sniff size: EOF ends the sniff and
+    // detection still succeeds on what arrived
+    {
+        std::vector<uint8_t> tiny_payload;
+        std::vector<uint8_t> tiny = make_wav(1, 8000, 2, &tiny_payload);
+        CHECK(tiny.size() < DETECT_CONTENT_RECOMMENDED_BYTES);
+
+        TestHttpServer::Response resp;
+        resp.content_type = "application/octet-stream";
+        resp.body = tiny;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/clip")));
+        CHECK(pump_to_completion(src, listener));
+
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(src.state() == DecoderState::IDLE);
+        CHECK(listener.pcm() == tiny_payload);
+        src.stop();
+        server.stop();
+    }
+
+    // The sniff reads into the ring buffer itself. A ring_buffer_size below the minimum is
+    // raised to MIN_RING_BUFFER_SIZE so the sniff window still fits, and a persistent ring
+    // buffer reset after a previous playback must sniff just as well. The requested 8 bytes
+    // are fewer than the 12 the WAV signature needs, so without the raise this
+    // generic-typed stream could not be identified and would fail.
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "application/octet-stream";
+        resp.body = wav;
+        resp.chunk_size = 7;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        DecoderConfig config;
+        config.ring_buffer_size = 8;
+        config.persistent_ring_buffer = true;
+        CaptureListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        for (int round = 0; round < 2; ++round) {
+            listener.reset_capture();
+            CHECK(src.play_url(server.url("/stream")));
+            CHECK(pump_to_completion(src, listener));
+            CHECK(!listener.saw_state(DecoderState::FAILED));
+            CHECK(listener.pcm() == payload);
+        }
+        src.stop();
+        server.stop();
+    }
+
+    // Undetectable content behind generic headers still fails asynchronously
+    {
+        const char* html = "<!doctype html><html><body>not audio</body></html>";
+        TestHttpServer::Response resp;
+        resp.content_type = "application/octet-stream";
+        resp.body.assign(html, html + std::strlen(html));
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::FAILED); }));
+        CHECK(src.state() == DecoderState::FAILED);
+        CHECK(!listener.saw_state(DecoderState::PLAYING));
+        CHECK_EQ(listener.pcm_size(), 0u);
+        src.stop();
+        server.stop();
+    }
+    return true;
+}
+
+static bool test_play_url_slow_sniff() {
+    // The reader sniffs the first body bytes before it reports the file type, and a slow
+    // server can stretch that well past the time connecting takes. The decoder must keep
+    // waiting for as long as the reader makes progress (regression: it gave up after
+    // http_timeout_ms * HTTP_MAX_CONNECT_ATTEMPTS + 2 s and failed the stream).
+    //
+    // With http_timeout_ms = 500 that old limit was 5 s. One byte every 100 ms keeps each
+    // gap well inside the sniff's own 500 ms no-progress deadline, and bytes that match no
+    // signature keep the sniff going for its full 64-byte window: about 6.4 s.
+    DecoderConfig config;
+    config.http_timeout_ms = 500;
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/mpeg";  // MP3 radio joined mid-frame: no tag, no frame sync
+    resp.body.assign(256, 0xA5);
+    resp.chunk_size = 1;
+    resp.chunk_delay_ms = 100;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/live")));
+    // The decoder starts (PLAYING) once the reader reports MP3 from the header. The bytes
+    // are not real MP3, so it may fail later; what matters is that it got that far.
+    CHECK(pump_until(
+        src,
+        [&]() {
+            return listener.saw_state(DecoderState::PLAYING) ||
+                   listener.saw_state(DecoderState::FAILED);
+        },
+        20000));
+    CHECK(listener.saw_state(DecoderState::PLAYING));
+
+    src.stop();
+    server.stop();
+    return true;
+}
+
+static bool test_play_url_sniff_stops_at_match() {
+    // The sniff stops as soon as the bytes so far identify the format, rather than
+    // waiting for its whole 64-byte window. The server sends a WAV header plus four bytes
+    // of audio (48 bytes) and then holds the connection open, and the sniff's own timeout
+    // is ten minutes, so only the early stop lets playback start: without it, this test
+    // waits out pump_until() instead. Nothing here is checked against a clock.
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(1, 8000, 2, &payload);
+    CHECK_EQ(wav.size(), 48u);
+
+    TestHttpServer::Response resp;
+    resp.content_type = "application/octet-stream";
+    resp.body = wav;
+    resp.stall_after_body = true;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    DecoderConfig config;
+    config.http_timeout_ms = 600000;  // ten minutes
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/live")));
+    CHECK(pump_until(
+        src, [&]() { return listener.saw_state(DecoderState::PLAYING); }, 60000));
+    // The sniffed bytes reach the decoder as ordinary stream data
+    CHECK(pump_until(
+        src, [&]() { return listener.pcm_size() == payload.size(); }, 60000));
+    CHECK(listener.pcm() == payload);
+
+    src.stop();
+    server.stop();
+    return true;
+}
+
+static bool test_reader_sniff_cancel() {
+    // A stop has to be able to cut the sniff short. The server sends one byte that matches
+    // no signature and then holds the connection open, and the sniff's own timeout is ten
+    // minutes, so only the cancel check can end start_url(): without it, this test hangs
+    // until the ctest timeout rather than failing on a clock.
+    //
+    // The reader sets file_type() from the headers after open() returns and before it
+    // sniffs, so a cancel that waits for file_type() to be set always lands in the sniff
+    // loop, never in the connect phase. It fires on the second sniff-phase check, after at
+    // least one read.
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = {0xA5};
+    resp.stall_after_body = true;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    RingBuffer ring;
+    CHECK(ring.create(MIN_RING_BUFFER_SIZE));
+    static constexpr uint32_t TEN_MINUTES_MS = 600000;
+    AudioReader reader(TEN_MINUTES_MS, 500, 25, 2048, "micro-decoder-test", "");
+    reader.set_sink(&ring);
+
+    struct CancelState {
+        AudioReader* reader;
+        int sniff_checks;
+    };
+    CancelState state{&reader, 0};
+    reader.set_cancel_check(
+        [](void* context) -> bool {
+            auto* st = static_cast<CancelState*>(context);
+            if (st->reader->file_type() == AudioFileType::NONE) {
+                return false;  // still connecting
+            }
+            return ++st->sniff_checks >= 2;
+        },
+        &state);
+
+    // Cancelled mid-sniff with nothing recognized: the header type stands
+    CHECK(reader.start_url(server.url("/live")));
+    CHECK_EQ(state.sniff_checks, 2);
+    CHECK(reader.file_type() == AudioFileType::WAV);
+
+    server.stop();
+    return true;
+}
+
+static bool test_play_url_sniff_timeout() {
+    // When the first bytes stop arriving, the sniff gives up after http_timeout_ms without
+    // progress and goes by the headers. The server sends one byte that matches no
+    // signature and then holds the connection open, so that timeout is the only way the
+    // sniff can end. Nothing here is checked against a clock.
+
+    // Generic Content-Type: nothing identifies the format, so the playback fails, without
+    // ever reaching PLAYING
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "application/octet-stream";
+        resp.body = {0xA5};
+        resp.stall_after_body = true;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        DecoderConfig config;
+        config.http_timeout_ms = 300;
+        CaptureListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/live")));
+        CHECK(pump_until(
+            src, [&]() { return listener.saw_state(DecoderState::FAILED); }, 60000));
+        CHECK(!listener.saw_state(DecoderState::PLAYING));
+        src.stop();
+        server.stop();
+    }
+
+    // Known Content-Type: the inconclusive sniff keeps the header type, so the decoder
+    // starts. The default http_timeout_ms keeps the connect budget the same as every other
+    // play_url() test here.
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/wav";
+        resp.body = {0xA5};
+        resp.stall_after_body = true;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/live")));
+        CHECK(pump_until(
+            src,
+            [&]() {
+                return listener.saw_state(DecoderState::PLAYING) ||
+                       listener.saw_state(DecoderState::FAILED);
+            },
+            60000));
+        CHECK(listener.saw_state(DecoderState::PLAYING));
+        src.stop();
+        server.stop();
+    }
     return true;
 }
 
@@ -2080,6 +2649,9 @@ static bool test_persistent_threads_reader_reuses_connection() {
 static const TestCase TESTS[] = {
     {"detect_content_type", test_detect_content_type},
     {"detect_url_extension", test_detect_url_extension},
+    {"detect_content_signatures", test_detect_content_signatures},
+    {"detect_content_short_buffers", test_detect_content_short_buffers},
+    {"detect_content_false_positives", test_detect_content_false_positives},
     {"stream_info", test_stream_info},
     {"transfer_buffer", test_transfer_buffer},
     {"ring_buffer_write_acquire", test_ring_buffer_write_acquire},
@@ -2090,6 +2662,7 @@ static const TestCase TESTS[] = {
     {"event_flags", test_event_flags},
     {"play_buffer_validation", test_play_buffer_validation},
     {"play_buffer_passthrough", test_play_buffer_passthrough},
+    {"play_buffer_autodetect", test_play_buffer_autodetect},
     {"play_buffer_backpressure", test_play_buffer_backpressure},
     {"play_buffer_stop_deferred", test_play_buffer_stop_deferred},
     {"stop_from_callback", test_stop_from_callback},
@@ -2099,6 +2672,11 @@ static const TestCase TESTS[] = {
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
+    {"play_url_content_sniff", test_play_url_content_sniff},
+    {"play_url_slow_sniff", test_play_url_slow_sniff},
+    {"play_url_sniff_stops_at_match", test_play_url_sniff_stops_at_match},
+    {"reader_sniff_cancel", test_reader_sniff_cancel},
+    {"play_url_sniff_timeout", test_play_url_sniff_timeout},
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_stop_with_full_ring_buffer", test_play_url_stop_with_full_ring_buffer},
