@@ -122,9 +122,16 @@ public:
         // Cap connect timeout to 10s: connections that take longer almost always fail
         curl_easy_setopt(this->easy_, CURLOPT_CONNECTTIMEOUT_MS,
                          static_cast<long>(std::min(timeout_ms, static_cast<uint32_t>(10000))));
-        // Stall detection: fail if transfer speed stays below 1 byte/s for timeout_ms
+        // Stall detection: fail if transfer speed stays below 1 byte/s for the whole header
+        // budget. It must outlast the reader's own timers: one header wait may take up to
+        // that budget, and the content sniff gives up after timeout_ms without progress and
+        // falls back to the headers, which only works if curl has not already failed the
+        // transfer. Rounded up to whole seconds so a sub-second timeout still gets a limit;
+        // zero leaves stall detection off, as before.
+        const uint64_t stall_ms = static_cast<uint64_t>(timeout_ms) * HTTP_MAX_CONNECT_ATTEMPTS;
         curl_easy_setopt(this->easy_, CURLOPT_LOW_SPEED_LIMIT, 1L);
-        curl_easy_setopt(this->easy_, CURLOPT_LOW_SPEED_TIME, static_cast<long>(timeout_ms / 1000));
+        curl_easy_setopt(this->easy_, CURLOPT_LOW_SPEED_TIME,
+                         static_cast<long>((stall_ms + 999) / 1000));
         curl_easy_setopt(this->easy_, CURLOPT_BUFFERSIZE, static_cast<long>(CURL_BUFFER_SIZE));
         curl_easy_setopt(this->easy_, CURLOPT_WRITEFUNCTION, curl_write_callback);
         curl_easy_setopt(this->easy_, CURLOPT_WRITEDATA, this);
