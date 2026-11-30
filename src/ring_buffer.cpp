@@ -15,7 +15,6 @@
 #include "ring_buffer.h"
 
 #include <algorithm>
-#include <cstring>
 
 namespace micro_decoder {
 
@@ -23,23 +22,34 @@ namespace micro_decoder {
 // Static constants
 // ============================================================================
 
-/// @brief Set by the producer to wake a consumer waiting for data
+/// @brief Set by every commit; a consumer waiting for data sleeps on it
 static constexpr uint32_t FLAG_DATA = (1U << 0);
-/// @brief Set by the consumer to wake a producer waiting for space
+/// @brief Set by every release; a producer waiting for space sleeps on it
 static constexpr uint32_t FLAG_SPACE = (1U << 1);
+/// @brief Set by wake_writer(); a producer waiting for space also wakes on it
+static constexpr uint32_t FLAG_WAKE = (1U << 2);
 
 // Sleeping and waking
 //
-// The side that finds nothing to do raises its "waiting" flag and then looks at the other
-// side's index once more before it sleeps. The other side publishes its index and then looks
-// at that "waiting" flag. All four of those accesses are sequentially consistent, so at
-// least one side sees the other: either the sleeper notices the new index and does not
-// sleep, or the publisher notices the sleeper and sets its wake-up bit. Everything else
-// uses the cheaper acquire/release orderings.
+// Each side publishes its index and then sets the other side's bit, every time. A side with
+// nothing to do clears its own bit, looks at the other side's index again, and sleeps on the
+// bit only if there is still nothing. The event group's lock puts the clear and any set in a
+// single order. If the set came first, the index it published was stored before it, so the
+// second look sees that index. If the clear came first, the set leaves the bit for the wait
+// to find. Either way nothing is missed, and the indices only need acquire/release.
 //
-// A wake-up bit can still arrive late, after the sleeper it was meant for has moved on, and
-// cut a later wait short. That is why the acquire calls may return empty-handed before their
-// timeout; it never loses data.
+// The clear is what makes sleeping work at all: with a set on every commit and release the
+// bit is nearly always up, so a wait that skipped the clear would return at once and the
+// task would spin.
+//
+// A bit can still be left over from data or space the side has already used, and cut its
+// next wait short. That is why the acquire calls may return empty-handed before their
+// timeout. It costs at most one extra pass per set, and never loses data.
+//
+// wake_writer() uses its own bit rather than a flag in memory. The producer consumes it with
+// a clear under the same lock, so whatever the caller posted before setting it is visible to
+// the producer by the time write_acquire() returns, with no read-modify-write on memory of
+// ours (which on the original ESP32 is not safe if it lands in PSRAM).
 
 // ============================================================================
 // RingBuffer
@@ -78,10 +88,7 @@ bool RingBuffer::reset() {
     this->write_acquired_len_ = 0;
     this->read_.store(0, std::memory_order_relaxed);
     this->write_.store(0, std::memory_order_relaxed);
-    this->reader_waiting_.store(false, std::memory_order_relaxed);
-    this->writer_waiting_.store(false, std::memory_order_relaxed);
-    this->writer_wake_requested_.store(false, std::memory_order_relaxed);
-    this->flags_.clear(FLAG_DATA | FLAG_SPACE);
+    this->flags_.clear(FLAG_DATA | FLAG_SPACE | FLAG_WAKE);
     return true;
 }
 
@@ -99,21 +106,21 @@ void RingBuffer::write_acquire(uint8_t** data, size_t* acquired_len, size_t max_
         this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
 
     if (free_bytes == 0 && timeout_ms > 0) {
-        // Drop any stale wake-up before announcing the wait, then look again before sleeping
-        this->flags_.clear(FLAG_SPACE);
-        this->writer_waiting_.store(true);
-        free_bytes = this->size_ - this->used(write_index, this->read_.load());
-        if (this->writer_wake_requested_.load()) {
-            // Asked not to sleep. Checked after the wake-up bit was dropped above, so a
-            // request that arrives from here on finds the bit clear and sets it again.
-            this->writer_wake_requested_.store(false);
-        } else if (free_bytes == 0) {
-            this->flags_.wait(FLAG_SPACE, false, false, timeout_ms);
-            this->writer_wake_requested_.store(false);
+        // Drop any stale space bit, and take a pending wake_writer() request with it in the
+        // same locked step. A request means: do not sleep at all.
+        uint32_t before = this->flags_.clear(FLAG_SPACE | FLAG_WAKE);
+        if ((before & FLAG_WAKE) == 0) {
             free_bytes =
                 this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
+            if (free_bytes == 0) {
+                this->flags_.wait(FLAG_SPACE | FLAG_WAKE, false, false, timeout_ms);
+                // Consume a request that ended the wait, or that arrived just after it
+                // ended for another reason; the caller checks for its request either way
+                this->flags_.clear(FLAG_WAKE);
+                free_bytes = this->size_ -
+                             this->used(write_index, this->read_.load(std::memory_order_acquire));
+            }
         }
-        this->writer_waiting_.store(false, std::memory_order_relaxed);
     }
 
     size_t start = this->offset(write_index);
@@ -129,10 +136,7 @@ void RingBuffer::wake_writer() {
     if (this->size_ == 0) {
         return;
     }
-    // The request first, then the bit: a producer that has already checked for the request
-    // has also already dropped the bit, so this set is the one it will wait on
-    this->writer_wake_requested_.store(true);
-    this->flags_.set(FLAG_SPACE);
+    this->flags_.set(FLAG_WAKE);
 }
 
 void RingBuffer::write_commit(size_t len) {
@@ -144,28 +148,8 @@ void RingBuffer::write_commit(size_t len) {
         return;
     }
     size_t write_index = this->write_.load(std::memory_order_relaxed);
-    this->write_.store(this->advance(write_index, len));
-    if (this->reader_waiting_.load()) {
-        this->flags_.set(FLAG_DATA);
-    }
-}
-
-size_t RingBuffer::write(const uint8_t* data, size_t len, uint32_t timeout_ms) {
-    size_t written = 0;
-    while (written < len) {
-        uint8_t* dest = nullptr;
-        size_t space = 0;
-        // Only the first region waits. A second one exists only when the free space wraps
-        // past the end of the storage, and is taken if it is already there.
-        this->write_acquire(&dest, &space, len - written, (written == 0) ? timeout_ms : 0);
-        if (space == 0) {
-            break;
-        }
-        std::memcpy(dest, data + written, space);
-        this->write_commit(space);
-        written += space;
-    }
-    return written;
+    this->write_.store(this->advance(write_index, len), std::memory_order_release);
+    this->flags_.set(FLAG_DATA);
 }
 
 void RingBuffer::receive_acquire(const uint8_t** data, size_t* acquired_len, size_t max_len,
@@ -180,15 +164,13 @@ void RingBuffer::receive_acquire(const uint8_t** data, size_t* acquired_len, siz
     size_t used_bytes = this->used(this->write_.load(std::memory_order_acquire), read_index);
 
     if (used_bytes == 0 && timeout_ms > 0) {
-        // Drop any stale wake-up before announcing the wait, then look again before sleeping
+        // Drop any stale data bit, then look again before sleeping
         this->flags_.clear(FLAG_DATA);
-        this->reader_waiting_.store(true);
-        used_bytes = this->used(this->write_.load(), read_index);
+        used_bytes = this->used(this->write_.load(std::memory_order_acquire), read_index);
         if (used_bytes == 0) {
             this->flags_.wait(FLAG_DATA, false, false, timeout_ms);
             used_bytes = this->used(this->write_.load(std::memory_order_acquire), read_index);
         }
-        this->reader_waiting_.store(false, std::memory_order_relaxed);
     }
 
     size_t start = this->offset(read_index);
@@ -205,11 +187,9 @@ void RingBuffer::receive_release() {
         return;
     }
     size_t read_index = this->read_.load(std::memory_order_relaxed);
-    this->read_.store(this->advance(read_index, this->acquired_len_));
+    this->read_.store(this->advance(read_index, this->acquired_len_), std::memory_order_release);
     this->acquired_len_ = 0;
-    if (this->writer_waiting_.load()) {
-        this->flags_.set(FLAG_SPACE);
-    }
+    this->flags_.set(FLAG_SPACE);
 }
 
 size_t RingBuffer::available() const {

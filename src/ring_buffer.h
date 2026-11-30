@@ -31,8 +31,9 @@ namespace micro_decoder {
  * @brief Single-producer/single-consumer byte ring buffer that owns its storage
  *
  * Exactly one thread may produce and exactly one may consume. Each side owns one index and
- * only reads the other's, so no lock is taken to move data; the event flags are only touched
- * when one side has to sleep or has to wake the other.
+ * only reads the other's, so no lock is taken to move data. Each commit and release also
+ * sets a wake-up bit in an event group, which is how a side that is asleep waiting for
+ * data or space learns there is some.
  *
  * Both sides work directly on the storage. The producer asks for a writable region, fills
  * it (for example by handing it to a socket read), and commits what it wrote. The consumer
@@ -41,7 +42,7 @@ namespace micro_decoder {
  *
  * Usage:
  * 1. Call create() with the desired size.
- * 2. Producer calls write_acquire()/write_commit(), or write() to copy from its own buffer.
+ * 2. Producer calls write_acquire()/write_commit().
  * 3. Consumer calls receive_acquire()/receive_release().
  *
  * @code
@@ -93,7 +94,8 @@ public:
     /// The returned pointer points directly into ring buffer storage. Nothing is reserved:
     /// the region only becomes visible to the consumer through write_commit(), and
     /// acquiring again without committing returns the same region.
-    /// @note Producer thread only. May return early with no space if woken spuriously.
+    /// @note Producer thread only. May return early with no space if woken spuriously, or
+    /// by wake_writer().
     /// @param[out] data Set to a pointer into ring buffer storage, or nullptr if full
     /// @param[out] acquired_len Number of contiguous bytes writable at *data
     /// @param max_len Maximum number of bytes to acquire
@@ -111,23 +113,15 @@ public:
     /// possibly none. This lets another thread get the producer's attention while the
     /// buffer is full, for example to have it act on a request posted elsewhere.
     ///
-    /// The request itself is the caller's to deliver: post it first, through an event flag
-    /// or a sequentially consistent atomic, then call this. The producer must check for it
-    /// every time write_acquire() returns. Posted any more weakly, the producer can look
-    /// before the request is visible and not look again until its wait times out.
+    /// The request itself is the caller's to deliver: post it first, then call this, and
+    /// have the producer check for it every time write_acquire() returns. Anything posted
+    /// before this call is visible to the producer once the write_acquire() it cuts short
+    /// returns, whatever memory ordering the post used.
     /// @note May be called from any thread while the buffer is in use, but must not
     /// overlap create() or release(). If it overlaps reset(), the wake-up may survive the
     /// reset and cut one later wait short; finish it before letting reset() run to avoid
     /// that. A no-op when nothing is allocated.
     void wake_writer();
-
-    /// @brief Copies up to len bytes into the ring buffer
-    /// @note Producer thread only.
-    /// @param data Pointer to the data to write
-    /// @param len Number of bytes to write
-    /// @param timeout_ms How long to wait for any free space, in milliseconds
-    /// @return Number of bytes written; less than len if the buffer fills up
-    size_t write(const uint8_t* data, size_t len, uint32_t timeout_ms);
 
     /// @brief Acquires a zero-copy view of up to max_len contiguous bytes
     /// @note Consumer thread only. The returned pointer is valid until receive_release().
@@ -176,7 +170,7 @@ private:
     }
 
     // Struct fields
-    /// @brief Carries the two wake-up bits; only touched when a side sleeps or wakes the other
+    /// @brief Carries the wake-up bits: data committed, space released, and wake_writer()
     EventFlags flags_;
     PlatformBuffer storage_;
 
@@ -197,14 +191,6 @@ private:
 
     // bool fields
     bool flags_created_{false};
-    /// @brief Set while the consumer may be asleep waiting for data
-    std::atomic<bool> reader_waiting_{false};
-    /// @brief Set by wake_writer() and cleared by the write_acquire() it cuts short
-    /// Outlives the wake-up bit, which write_acquire() drops before sleeping, so a wake-up
-    /// requested just before the producer goes to sleep is not lost.
-    std::atomic<bool> writer_wake_requested_{false};
-    /// @brief Set while the producer may be asleep waiting for space
-    std::atomic<bool> writer_waiting_{false};
 };
 
 }  // namespace micro_decoder

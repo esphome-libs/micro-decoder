@@ -73,8 +73,9 @@ public:
 
     /// @brief Clears the specified bits
     /// @param bits Bit mask to clear
-    void clear(uint32_t bits) {
-        xEventGroupClearBits(this->handle_, bits);
+    /// @return Bit pattern before the clear
+    uint32_t clear(uint32_t bits) {
+        return xEventGroupClearBits(this->handle_, bits);
     }
 
     /// @brief Returns the current bit pattern
@@ -154,9 +155,12 @@ public:
 
     /// @brief Clears the specified bits
     /// @param bits Bit mask to clear
-    void clear(uint32_t bits) {
+    /// @return Bit pattern before the clear
+    uint32_t clear(uint32_t bits) {
         std::lock_guard<std::mutex> lock(this->mtx_);
+        uint32_t before = this->bits_;
         this->bits_ &= ~bits;
+        return before;
     }
 
     /// @brief Returns the current bit pattern
