@@ -1954,6 +1954,66 @@ static bool test_persistent_threads_stop_and_destroy() {
     return true;
 }
 
+static bool test_persistent_threads_reader_recovers_after_failure() {
+    // A persistent reader keeps one HTTP client for its whole life and only closes it between
+    // playbacks. A request that fails on the HTTP status, or connects fine but serves
+    // something undecodable, must leave that client ready for the next URL: each good
+    // playback after a failure has to come out bit-exact.
+    DecoderConfig config;
+    config.persistent_threads = true;
+
+    TestHttpServer::Response missing;
+    missing.status = "404 Not Found";
+    missing.content_type = "text/plain";
+    missing.body = {'n', 'o', 'p', 'e'};
+    TestHttpServer missing_server;
+    CHECK(missing_server.start(missing));
+
+    const char* m3u = "#EXTM3U\nhttp://radio.example/real-stream\n";
+    TestHttpServer::Response playlist;
+    playlist.content_type = "audio/mpegurl";
+    playlist.body.assign(m3u, m3u + std::strlen(m3u));
+    TestHttpServer playlist_server;
+    CHECK(playlist_server.start(playlist));
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response good;
+    good.content_type = "audio/wav";
+    good.body = make_wav(2, 44100, 4096, &payload, 0xEEEE5555);
+    good.chunk_size = 1024;
+    TestHttpServer good_server;
+    CHECK(good_server.start(good));
+
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+
+    const std::string failing_urls[] = {missing_server.url("/gone.mp3"),
+                                        playlist_server.url("/listen.m3u")};
+    for (int round = 0; round < 2; ++round) {
+        for (const std::string& url : failing_urls) {
+            listener.reset_capture();
+            CHECK(src.play_url(url));
+            CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::FAILED); }));
+            CHECK(!listener.saw_state(DecoderState::PLAYING));
+            CHECK_EQ(listener.pcm_size(), 0u);
+            src.stop();
+
+            listener.reset_capture();
+            CHECK(src.play_url(good_server.url("/stream")));
+            CHECK(pump_to_completion(src, listener));
+            CHECK(!listener.saw_state(DecoderState::FAILED));
+            CHECK(src.state() == DecoderState::IDLE);
+            CHECK(listener.pcm() == payload);
+        }
+    }
+
+    missing_server.stop();
+    playlist_server.stop();
+    good_server.stop();
+    return true;
+}
+
 static const TestCase TESTS[] = {
     {"detect_content_type", test_detect_content_type},
     {"detect_url_extension", test_detect_url_extension},
@@ -1986,6 +2046,8 @@ static const TestCase TESTS[] = {
      test_persistent_threads_reuse_persistent_ring_buffer},
     {"persistent_threads_restart_after_stop", test_persistent_threads_restart_after_stop},
     {"persistent_threads_stop_and_destroy", test_persistent_threads_stop_and_destroy},
+    {"persistent_threads_reader_recovers_after_failure",
+     test_persistent_threads_reader_recovers_after_failure},
 };
 
 int main(int argc, char* argv[]) {

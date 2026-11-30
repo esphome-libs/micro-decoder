@@ -32,23 +32,36 @@ static constexpr const char* TAG = "micro_decoder.http_client";
 static constexpr uint8_t MAX_REDIRECTIONS = 5;
 static constexpr uint8_t MAX_HEADER_ATTEMPTS = HTTP_MAX_CONNECT_ATTEMPTS;
 
-/// @brief Returns true if the URL begins with an "https:" scheme (case-insensitive)
-static bool url_has_https_scheme(const std::string& url) {
-    static constexpr char SCHEME[] = "https:";
-    static constexpr size_t SCHEME_LEN = sizeof(SCHEME) - 1;
-    if (url.size() < SCHEME_LEN) {
-        return false;
+/// @brief Builds the Host header value esp_http_client_init() would derive from url
+/// The URL's authority, without userinfo and without a ":80" or ":443" port, which
+/// esp_http_client also leaves out. IPv6 literals keep the brackets they have in the URL.
+/// @param url Absolute HTTP or HTTPS URL
+/// @return The header value, or an empty string if url has no authority
+static std::string host_header_for(const std::string& url) {
+    size_t start = url.find("://");
+    if (start == std::string::npos) {
+        return {};
     }
-    for (size_t i = 0; i < SCHEME_LEN; ++i) {
-        char c = url[i];
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<char>(c + ('a' - 'A'));
-        }
-        if (c != SCHEME[i]) {
-            return false;
+    start += 3;
+    size_t end = url.find_first_of("/?#", start);
+    if (end == std::string::npos) {
+        end = url.size();
+    }
+    size_t at = url.rfind('@', end - 1);
+    if (at != std::string::npos && at >= start) {
+        start = at + 1;
+    }
+    std::string host = url.substr(start, end - start);
+    // A port follows the last ':' unless that colon sits inside an IPv6 literal
+    size_t colon = host.rfind(':');
+    size_t bracket = host.rfind(']');
+    if (colon != std::string::npos && (bracket == std::string::npos || colon > bracket)) {
+        const std::string port = host.substr(colon + 1);
+        if (port == "80" || port == "443" || port.empty()) {
+            host.erase(colon);
         }
     }
-    return true;
+    return host;
 }
 
 // ============================================================================
@@ -61,13 +74,14 @@ public:
     EspHttpClient() = default;
 
     ~EspHttpClient() override {
-        this->close();
+        this->cleanup();
     }
 
     /// @brief Opens an HTTP connection and begins streaming via esp_http_client
     /// @param request Connection settings, timeouts, and cancellation hook
     /// @return true on success (2xx status), false on connection error or non-2xx status
     bool open(const HttpRequest& request) override {
+        // Drops any previous connection but keeps the handle, which is reused below
         this->close();
         this->complete_ = false;
         this->response_ = HttpResponse{};
@@ -85,20 +99,28 @@ public:
             cfg.user_agent = request.user_agent.c_str();
         }
 
-        if (url_has_https_scheme(request.url)) {
-            if (!request.ca_certificate.empty()) {
-                cfg.cert_pem = request.ca_certificate.c_str();
-            } else {
+        // Set up TLS whatever the scheme: the handle carries both transports and may be
+        // reused for an HTTPS URL after this one, and a plain HTTP request never touches it
+        if (!request.ca_certificate.empty()) {
+            cfg.cert_pem = request.ca_certificate.c_str();
+        } else {
 #if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-                cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
 #endif
-            }
         }
 
-        this->client_ = esp_http_client_init(&cfg);
+        if (this->client_ != nullptr) {
+            if (!this->reset_for(request)) {
+                // Fall back to a fresh handle rather than fail the playback
+                this->cleanup();
+            }
+        }
         if (this->client_ == nullptr) {
-            MD_LOGE(TAG, "esp_http_client_init failed");
-            return false;
+            this->client_ = esp_http_client_init(&cfg);
+            if (this->client_ == nullptr) {
+                MD_LOGE(TAG, "esp_http_client_init failed");
+                return false;
+            }
         }
 
         esp_err_t err = esp_http_client_open(this->client_, 0);
@@ -186,6 +208,7 @@ public:
         esp_http_client_set_timeout_ms(this->client_, static_cast<int>(request.read_timeout_ms));
 
         this->response_.status_code = status;
+        this->connected_ = true;
         MD_LOGD(TAG, "Connected: status=%d content-type='%s'", status,
                 this->response_.content_type.c_str());
         return true;
@@ -204,7 +227,7 @@ public:
     /// @return Bytes read (>0), 0 when no data is available (check is_complete() for EOF), -1 on
     /// error
     int read(uint8_t* buffer, size_t max_length) override {
-        if (this->client_ == nullptr) {
+        if (this->client_ == nullptr || !this->connected_) {
             return -1;
         }
         if (this->complete_) {
@@ -230,10 +253,16 @@ public:
         return this->complete_;
     }
 
-    /// @brief Closes the HTTP connection and frees esp_http_client resources
-    /// @note Safe to call multiple times; a no-op if already closed
+    /// @brief Closes the HTTP connection, keeping the esp_http_client handle for the next open()
+    /// @note Safe to call multiple times; a no-op if already closed. The handle, with its
+    /// receive buffer and TLS transport, is only freed by the destructor.
     void close() override {
-        this->cleanup();
+        this->connected_ = false;
+        if (this->client_ != nullptr) {
+            esp_http_client_close(this->client_);
+            // Body bytes cached during the header fetch belong to the old response
+            esp_http_client_clear_response_buffer(this->client_);
+        }
     }
 
 private:
@@ -248,8 +277,42 @@ private:
         return ESP_OK;
     }
 
-    /// @brief Closes and cleans up the HTTP client handle
+    /// @brief Points the existing handle at request.url, clearing state left by the last request
+    /// @note Settings fixed at esp_http_client_init() time (receive buffer, User-Agent, TLS
+    /// certificates) carry over from the request the handle was created for, which callers
+    /// keep unchanged across opens; see HttpClient::open().
+    /// @param request Connection settings for the next open
+    /// @return true if the handle is ready to open, false if it should be replaced
+    bool reset_for(const HttpRequest& request) {
+        // set_url() only overwrites credentials when the new URL carries some, so clear any
+        // a previous URL left behind rather than send them to this host
+        esp_http_client_set_username(this->client_, nullptr);
+        esp_http_client_set_password(this->client_, nullptr);
+        esp_http_client_set_authtype(this->client_, HTTP_AUTH_TYPE_NONE);
+        // A previous request may have followed redirects to another URL, and switched to
+        // the read timeout once its headers were in
+        esp_http_client_reset_redirect_counter(this->client_);
+        esp_http_client_set_timeout_ms(this->client_, static_cast<int>(request.connect_timeout_ms));
+        esp_err_t err = esp_http_client_set_url(this->client_, request.url.c_str());
+        if (err != ESP_OK) {
+            MD_LOGW(TAG, "Could not reuse HTTP client: %s", esp_err_to_name(err));
+            return false;
+        }
+        // set_url() rewrites Host only when the host name changes, and then without the
+        // port, so a change of port alone (one server's 8123 to another's 8097 on the same
+        // box) would keep the old header. Set it the way esp_http_client_init() would.
+        const std::string host = host_header_for(request.url);
+        if (host.empty() ||
+            esp_http_client_set_header(this->client_, "Host", host.c_str()) != ESP_OK) {
+            MD_LOGW(TAG, "Could not set the Host header on a reused HTTP client");
+            return false;
+        }
+        return true;
+    }
+
+    /// @brief Closes and frees the HTTP client handle
     void cleanup() {
+        this->connected_ = false;
         if (this->client_ != nullptr) {
             esp_http_client_close(this->client_);
             esp_http_client_cleanup(this->client_);
@@ -265,6 +328,7 @@ private:
 
     // bool fields
     bool complete_{false};
+    bool connected_{false};
 };
 
 // ============================================================================

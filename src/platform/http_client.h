@@ -84,7 +84,13 @@ struct HttpRequest {
  *   1. Call open() with a fully populated HttpRequest.
  *   2. Call response_info() to inspect the HTTP status and Content-Type.
  *   3. Loop calling read() until is_complete() returns true.
- *   4. Call close() to release resources.
+ *   4. Call close() to end the request.
+ *
+ * A client may be opened again after close(). Implementations are free to keep their
+ * connection handle and buffers across that cycle instead of rebuilding them, so every
+ * HttpRequest passed to one instance must differ only in url and the cancel hook. The
+ * ca_certificate string must also stay alive and unchanged for as long as the instance:
+ * the ESP-IDF client keeps a pointer to its characters rather than a copy.
  *
  * @code
  *   HttpRequest request;
@@ -134,7 +140,9 @@ public:
     /// @return true when all body data has been received, false otherwise
     virtual bool is_complete() const = 0;
 
-    /// @brief Closes the connection and frees resources
+    /// @brief Closes the connection
+    /// @note The instance may hold on to its handle and buffers for the next open(); they are
+    /// released when it is destroyed.
     virtual void close() = 0;
 };
 

@@ -53,7 +53,7 @@ public:
     CurlHttpClient() = default;
 
     ~CurlHttpClient() override {
-        this->close();
+        this->release();
     }
 
     /// @brief Opens an HTTP connection and blocks until headers arrive
@@ -67,36 +67,35 @@ public:
     bool open(const HttpRequest& request) override {
         const uint32_t timeout_ms = request.connect_timeout_ms;
 
+        // Ends any previous transfer but keeps the handles and buffer, which are reused below
         this->close();
 
-        this->easy_ = curl_easy_init();
-        if (this->easy_ == nullptr) {
-            MD_LOGE(TAG, "curl_easy_init failed");
-            return false;
+        if (this->easy_ != nullptr) {
+            // Forget every option the previous request set. The handle keeps its connection
+            // and DNS caches, so a request to the same host can skip the TCP and TLS setup.
+            curl_easy_reset(this->easy_);
+        } else {
+            this->easy_ = curl_easy_init();
+            if (this->easy_ == nullptr) {
+                MD_LOGE(TAG, "curl_easy_init failed");
+                return false;
+            }
         }
 
-        this->multi_ = curl_multi_init();
         if (this->multi_ == nullptr) {
-            curl_easy_cleanup(this->easy_);
-            this->easy_ = nullptr;
-            MD_LOGE(TAG, "curl_multi_init failed");
-            return false;
+            this->multi_ = curl_multi_init();
+            if (this->multi_ == nullptr) {
+                MD_LOGE(TAG, "curl_multi_init failed");
+                this->release();
+                return false;
+            }
         }
 
-        if (!this->buf_.allocate(CURL_BUFFER_SIZE)) {
+        if (!this->buf_ && !this->buf_.allocate(CURL_BUFFER_SIZE)) {
             MD_LOGE(TAG, "Failed to allocate buffer");
-            this->close();
+            this->release();
             return false;
         }
-        this->buf_write_ = 0;
-        this->buf_read_ = 0;
-
-        this->headers_ready_ = false;
-        this->location_seen_ = false;
-        this->transfer_done_ = false;
-        this->error_ = false;
-        this->cancelled_ = false;
-        this->response_ = HttpResponse{};
 
         curl_easy_setopt(this->easy_, CURLOPT_URL, request.url.c_str());
         if (!request.user_agent.empty()) {
@@ -132,7 +131,11 @@ public:
         curl_easy_setopt(this->easy_, CURLOPT_HEADERFUNCTION, curl_header_callback);
         curl_easy_setopt(this->easy_, CURLOPT_HEADERDATA, this);
 
-        curl_multi_add_handle(this->multi_, this->easy_);
+        if (curl_multi_add_handle(this->multi_, this->easy_) != CURLM_OK) {
+            MD_LOGE(TAG, "curl_multi_add_handle failed");
+            return false;
+        }
+        this->active_ = true;
 
         // Poll until headers arrive or timeout. curl gets the whole connect budget in one
         // attempt rather than the fresh reconnects the ESP client needs: those work around
@@ -203,7 +206,7 @@ public:
     /// @return Bytes read (>0), 0 when no data is available (check is_complete() for EOF), -1 on
     /// error
     int read(uint8_t* buffer, size_t max_length) override {
-        if (!this->buf_) {
+        if (!this->active_) {
             return -1;
         }
         if (this->error_) {
@@ -251,31 +254,23 @@ public:
     /// @brief Returns true when all body data has been received and consumed
     /// @return true when all body data has been received and consumed, false otherwise
     bool is_complete() const override {
-        if (!this->buf_) {
+        if (!this->active_) {
             return true;
         }
         return this->transfer_done_ && (this->buf_read_ >= this->buf_write_);
     }
 
-    /// @brief Stops the transfer and frees all curl resources
+    /// @brief Stops the transfer, keeping the curl handles and buffer for the next open()
+    /// @note Safe to call multiple times. The handles and buffer are only freed by the destructor.
     void close() override {
+        // Any data curl still hands over while being detached belongs to the old transfer
         this->cancelled_ = true;
 
-        if (this->multi_ != nullptr && this->easy_ != nullptr) {
+        if (this->active_) {
             curl_multi_remove_handle(this->multi_, this->easy_);
+            this->active_ = false;
         }
 
-        if (this->easy_ != nullptr) {
-            curl_easy_cleanup(this->easy_);
-            this->easy_ = nullptr;
-        }
-
-        if (this->multi_ != nullptr) {
-            curl_multi_cleanup(this->multi_);
-            this->multi_ = nullptr;
-        }
-
-        this->buf_ = PlatformBuffer{};
         this->buf_write_ = 0;
         this->buf_read_ = 0;
         this->headers_ready_ = false;
@@ -288,6 +283,23 @@ public:
     }
 
 private:
+    /// @brief Ends any transfer and frees the curl handles and buffer
+    void release() {
+        this->close();
+
+        if (this->easy_ != nullptr) {
+            curl_easy_cleanup(this->easy_);
+            this->easy_ = nullptr;
+        }
+
+        if (this->multi_ != nullptr) {
+            curl_multi_cleanup(this->multi_);
+            this->multi_ = nullptr;
+        }
+
+        this->buf_ = PlatformBuffer{};
+    }
+
     friend size_t curl_write_callback(char* ptr, size_t size, size_t nmemb, void* userdata);
     friend size_t curl_header_callback(char* buffer, size_t size, size_t nitems, void* userdata);
 
@@ -321,6 +333,8 @@ private:
     size_t buf_write_{0};
 
     // 8-bit fields
+    /// @brief True while easy_ is attached to multi_, from open() until close()
+    bool active_{false};
     bool cancelled_{false};
     bool error_{false};
     bool headers_ready_{false};
