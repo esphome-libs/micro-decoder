@@ -22,6 +22,7 @@
 #include "platform/thread.h"
 #include "ring_buffer.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -67,6 +68,10 @@ static constexpr uint32_t ALL_FLAGS =
 
 // Waits with no timeout. The event flags treat this value as "forever" on every platform.
 static constexpr uint32_t WAIT_FOREVER_MS = UINT32_MAX;
+
+// Longest the reader backs off when the HTTP client has no data yet. Readiness of the
+// network sets no flag, so a longer backoff only delays the next read.
+static constexpr uint32_t MAX_HTTP_IDLE_BACKOFF_MS = 100;
 
 // ============================================================================
 // DecoderSource::Impl
@@ -389,9 +394,12 @@ struct DecoderSource::Impl {
 
             if (rs == AudioReaderState::IDLE) {
                 // No data available from HTTP; yield to avoid a tight spin.
-                // Wakes immediately on a stop command or decoder exit.
-                this->event_flags.wait(FLAG_COMMAND_STOP | FLAG_DECODER_DONE, false, false,
-                                       this->config.reader_write_timeout_ms);
+                // Wakes immediately on a stop command or decoder exit. Nothing signals
+                // that the network has data, so this wait is always bounded, even when
+                // the wait for ring buffer space is not.
+                this->event_flags.wait(
+                    FLAG_COMMAND_STOP | FLAG_DECODER_DONE, false, false,
+                    std::min(this->config.reader_write_timeout_ms, MAX_HTTP_IDLE_BACKOFF_MS));
             }
         }
     }

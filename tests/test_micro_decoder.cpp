@@ -293,6 +293,38 @@ static bool pump_until(DecoderSource& src, const std::function<bool()>& pred,
     return false;
 }
 
+/// @brief Waits until an endless stream backs up all the way to the server
+/// The server always has data to send, so once its send count holds still for longer than
+/// any HTTP-idle backoff, nothing is reading the socket: the reader is parked in its wait
+/// for ring buffer space, not polling the network. Use with a listener that consumes
+/// nothing, so the ring buffer never drains.
+///
+/// A failed playback also goes still, once the reader hangs up, so leaving PLAYING or
+/// losing the connection fails the wait rather than passing for backpressure.
+template <typename Server>
+static bool wait_for_backpressure(DecoderSource& src, const Server& server,
+                                  uint32_t timeout_ms = 15000) {
+    static constexpr uint64_t STILL_MS = 500;  // well past the reader's 100 ms idle cap
+    uint64_t deadline = now_ms() + timeout_ms;
+    size_t last = server.bytes_sent();
+    uint64_t still_since = now_ms();
+    while (now_ms() < deadline) {
+        src.loop();
+        if (src.state() != DecoderState::PLAYING || server.client_disconnected()) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        size_t sent = server.bytes_sent();
+        if (sent != last) {
+            last = sent;
+            still_since = now_ms();
+        } else if (now_ms() - still_since >= STILL_MS) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Pump until the listener has observed a terminal state (IDLE after PLAYING,
 // or FAILED at any point).
 static bool pump_to_completion(DecoderSource& src, const CaptureListener& listener,
@@ -400,6 +432,10 @@ public:
     }
     int requests() const {
         return this->requests_.load();
+    }
+    // Body bytes the client has taken off the socket's send side since start()
+    size_t bytes_sent() const {
+        return this->bytes_sent_.load();
     }
 
 private:
@@ -1703,8 +1739,9 @@ static bool test_play_url_small_ring_buffer() {
 static bool test_play_url_persistent_ring_buffer_reuse() {
     // With persistent_ring_buffer the same storage carries every playback, and reset() is
     // all that stands between the next stream and whatever the last one left behind. Stop a
-    // live stream while a slow listener has the ring full, then play a finite one: it must
-    // come out bit-exact, with nothing from the first stream in front of it.
+    // live stream while a stalled listener has the ring full of unread data, then play a
+    // finite one: it must come out bit-exact, with nothing from the first stream in front
+    // of it.
     DecoderConfig config;
     config.persistent_ring_buffer = true;
     config.ring_buffer_size = 4093;
@@ -1725,15 +1762,16 @@ static bool test_play_url_persistent_ring_buffer_reuse() {
     TestHttpServer finite_server;
     CHECK(finite_server.start(finite));
 
+    // Accept nothing, so the decoder stalls and the reader fills the ring buffer
     CaptureListener listener;
-    listener.max_consume = 256;
+    listener.max_consume = 0;
     listener.consume_delay_ms = 2;
     DecoderSource src(config);
     src.set_listener(&listener);
     CHECK(src.play_url(live_server.url("/live")));
-    CHECK(pump_until(src, [&]() { return listener.pcm_size() > 0; }));
-    // The listener drains far slower than the server sends, so by now the ring is full
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::PLAYING); }));
+    // The whole stream has backed up to the server, so the ring is full of unread data
+    CHECK(wait_for_backpressure(src, live_server));
     src.stop();
     src.loop();
 
@@ -2245,14 +2283,48 @@ static bool test_play_url_stop_with_full_ring_buffer() {
     src.set_listener(&listener);
     CHECK(src.play_url(server.url("/live")));
     CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::PLAYING); }));
-    // Give the reader time to fill the ring buffer and start waiting for space
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // Wait until the reader sits in its wait for ring buffer space. The HTTP-idle backoff
+    // is bounded, so a reader parked there would keep pulling bytes and never let the
+    // server go still; only the space wait, which only wake_writer() can end, does.
+    CHECK(wait_for_backpressure(src, server));
 
     uint64_t start = now_ms();
     src.stop();
     CHECK(now_ms() - start < 2000);
     CHECK(src.state() == DecoderState::IDLE);
 
+    server.stop();
+    return true;
+}
+
+static bool test_play_url_pausing_server_with_unbounded_space_wait() {
+    // reader_write_timeout_ms of UINT32_MAX makes the wait for ring buffer space unbounded,
+    // but must not make the reader's HTTP-idle backoff unbounded too: nothing signals that
+    // the network has data again, so a server that pauses between chunks would stall the
+    // playback until stop() (regression: the reader slept forever after the first pause).
+    DecoderConfig config;
+    config.reader_write_timeout_ms = UINT32_MAX;
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 4096, &payload);
+    // Many short pauses: the bug needs only one idle read to strike, and missing every one
+    // of ~30 gaps would take the reader being descheduled for most of the stream
+    resp.chunk_size = 512;
+    resp.chunk_delay_ms = 20;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(listener.pcm() == payload);
+
+    src.stop();
     server.stop();
     return true;
 }
@@ -2680,6 +2752,8 @@ static const TestCase TESTS[] = {
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_stop_with_full_ring_buffer", test_play_url_stop_with_full_ring_buffer},
+    {"play_url_pausing_server_with_unbounded_space_wait",
+     test_play_url_pausing_server_with_unbounded_space_wait},
     {"play_url_reader_stops_on_decoder_exit", test_play_url_reader_stops_on_decoder_exit},
     {"thread_token_detects_one_shot_threads", test_thread_token_detects_one_shot_threads},
     {"persistent_threads_reuse", test_persistent_threads_reuse},
