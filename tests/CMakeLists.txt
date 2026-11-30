@@ -104,7 +104,13 @@ set(DECODER_TESTS
     play_url_extension_fallback
     play_url_error_states
     play_url_stop_mid_stream
+    play_url_stop_with_full_ring_buffer
     play_url_reader_stops_on_decoder_exit
+    thread_token_detects_one_shot_threads
+    persistent_threads_reuse
+    persistent_threads_reuse_persistent_ring_buffer
+    persistent_threads_restart_after_stop
+    persistent_threads_stop_and_destroy
 )
 
 foreach(test_name IN LISTS DECODER_TESTS)
