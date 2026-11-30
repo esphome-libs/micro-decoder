@@ -61,19 +61,22 @@ AudioReader::AudioReader(uint32_t http_timeout_ms, uint32_t http_read_timeout_ms
 }
 
 AudioReader::~AudioReader() {
-    if (this->client_) {
-        this->client_->close();
-    }
+    this->finish_stream();
 }
 
 bool AudioReader::start_url(const std::string& url) {
     this->file_type_ = AudioFileType::NONE;
-    this->client_ = create_http_client();
+    this->streaming_ = false;
+    // Reuse the client from an earlier stream when there is one. It is only closed between
+    // streams, so the platform can keep its handle and buffers rather than rebuild them.
+    if (!this->client_) {
+        this->client_ = create_http_client();
+    }
     this->request_.url = url;
 
     if (!this->client_->open(this->request_)) {
         MD_LOGE(TAG, "Failed to connect to URL: %s", url.c_str());
-        this->client_.reset();
+        this->client_->close();
         return false;
     }
 
@@ -102,9 +105,10 @@ bool AudioReader::start_url(const std::string& url) {
     if (this->file_type_ == AudioFileType::NONE) {
         MD_LOGE(TAG, "Could not determine audio file type from URL, Content-Type, or content");
         this->client_->close();
-        this->client_.reset();
         return false;
     }
+
+    this->streaming_ = true;
 
     MD_LOGI(TAG, "Streaming %s (%s)", url.c_str(), audio_file_type_to_string(this->file_type_));
     return true;
@@ -180,7 +184,7 @@ AudioFileType AudioReader::sniff_content() {
 }
 
 AudioReaderState AudioReader::run() {
-    if (!this->client_) {
+    if (!this->streaming_) {
         return AudioReaderState::FAILED;
     }
 
@@ -202,8 +206,7 @@ AudioReaderState AudioReader::run() {
 
     if (received < 0) {
         MD_LOGE(TAG, "HTTP read error");
-        this->client_->close();
-        this->client_.reset();
+        this->finish_stream();
         return AudioReaderState::FAILED;
     }
 
@@ -215,12 +218,18 @@ AudioReaderState AudioReader::run() {
     // received == 0: no new data this call; check if the transfer is fully done
     if (this->client_->is_complete()) {
         MD_LOGD(TAG, "HTTP read complete");
-        this->client_->close();
-        this->client_.reset();
+        this->finish_stream();
         return AudioReaderState::FINISHED;
     }
 
     return AudioReaderState::IDLE;
+}
+
+void AudioReader::finish_stream() {
+    this->streaming_ = false;
+    if (this->client_) {
+        this->client_->close();
+    }
 }
 
 }  // namespace micro_decoder

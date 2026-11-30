@@ -303,7 +303,9 @@ struct DecoderConfig {
     /// play_url() reports a failure is six times this value. On ESP-IDF each attempt is a
     /// fresh connection; on host the budget is spent waiting on one. It also bounds how long
     /// stop() waits while connecting, since a stop is noticed once per attempt at worst. Body
-    /// reads use http_read_timeout_ms instead.
+    /// reads use http_read_timeout_ms instead. On host (libcurl), a stream that stops
+    /// delivering data fails once it has stayed below 1 byte/s for that same six-attempt
+    /// budget (30 s by default), rounded up to whole seconds; zero turns this check off.
     uint32_t http_timeout_ms{5000};  // NOLINT(readability-magic-numbers)
 
     /// @brief Maximum time a single HTTP body read may block, in milliseconds (ESP-IDF only)

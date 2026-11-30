@@ -322,6 +322,16 @@ struct DecoderSource::Impl {
     /// so that looping back cannot re-run a playback the caller has already been told is
     /// done.
     void reader_thread_main() {
+        // One AudioReader for the thread's whole life, so a persistent reader keeps its HTTP
+        // client (and, on ESP-IDF, the esp_http_client handle with its receive buffer and TLS
+        // transport) between playbacks instead of rebuilding it for each one
+        AudioReader reader(this->config.http_timeout_ms, this->config.http_read_timeout_ms,
+                           this->config.reader_write_timeout_ms, this->config.http_rx_buffer_size,
+                           this->config.http_user_agent, this->config.http_ca_certificate);
+        reader.set_sink(&this->ring_buffer);
+        // Connecting blocks for far longer than a body read, so let it be abandoned too
+        reader.set_cancel_check(&Impl::reader_cancelled, this);
+
         do {
             uint32_t bits = this->event_flags.wait(FLAG_READER_START | FLAG_SHUTDOWN, false, false,
                                                    WAIT_FOREVER_MS);
@@ -329,7 +339,9 @@ struct DecoderSource::Impl {
                 break;
             }
             this->event_flags.clear(FLAG_READER_START);
-            this->reader_thread_func();
+            this->reader_thread_func(reader);
+            // Hang up now rather than at the next playback, so an idle reader holds no socket
+            reader.finish_stream();
             this->event_flags.set(FLAG_READER_EXITED);
         } while (this->config.persistent_threads);
     }
@@ -342,15 +354,9 @@ struct DecoderSource::Impl {
         return (impl->event_flags.get() & (FLAG_COMMAND_STOP | FLAG_DECODER_DONE)) != 0;
     }
 
-    /// @brief Reader thread entry point that streams from the URL in this->url
-    void reader_thread_func() {
-        AudioReader reader(this->config.http_timeout_ms, this->config.http_read_timeout_ms,
-                           this->config.reader_write_timeout_ms, this->config.http_rx_buffer_size,
-                           this->config.http_user_agent, this->config.http_ca_certificate);
-        reader.set_sink(&this->ring_buffer);
-        // Connecting blocks for far longer than a body read, so let it be abandoned too
-        reader.set_cancel_check(&Impl::reader_cancelled, this);
-
+    /// @brief Streams one playback from the URL in this->url
+    /// @param reader The thread's reader, reused across playbacks when threads persist
+    void reader_thread_func(AudioReader& reader) {
         if (!reader.start_url(this->url)) {
             MD_LOGE(TAG, "Reader failed to open URL");
             this->event_flags.set(FLAG_READER_ERROR);

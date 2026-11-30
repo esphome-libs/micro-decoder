@@ -120,6 +120,8 @@ set(DECODER_TESTS
     persistent_threads_reuse_persistent_ring_buffer
     persistent_threads_restart_after_stop
     persistent_threads_stop_and_destroy
+    persistent_threads_reader_recovers_after_failure
+    persistent_threads_reader_reuses_connection
 )
 
 foreach(test_name IN LISTS DECODER_TESTS)

@@ -326,6 +326,7 @@ public:
         // After the body, hold the connection open without sending anything more until
         // stop(). No Content-Length is sent, so the client cannot tell the body has ended.
         bool stall_after_body{false};
+        bool keep_alive{false};  // serve further requests on the connection instead of closing
     };
 
     ~TestHttpServer() {
@@ -393,6 +394,14 @@ public:
         return this->client_disconnected_.load();
     }
 
+    // Connections accepted and requests answered since start()
+    int connections() const {
+        return this->connections_.load();
+    }
+    int requests() const {
+        return this->requests_.load();
+    }
+
 private:
     void serve_loop() {
         while (this->running_.load()) {
@@ -439,7 +448,18 @@ private:
         return off == len;
     }
 
+    // Serves requests on one connection: just the first, or with keep_alive every one the
+    // client sends until it hangs up or goes idle
     void handle(int conn) {
+        bool first = true;
+        while (this->respond(conn, first) && this->response_.keep_alive &&
+               this->response_.infinite_pattern.empty()) {
+            first = false;
+        }
+    }
+
+    // Reads one request and sends the response; false once the connection is finished
+    bool respond(int conn, bool first) {
         // Read the request head (discarded; every request gets the same response)
         char buf[2048];
         std::string request;
@@ -454,10 +474,15 @@ private:
             }
             ssize_t n = ::recv(conn, buf, sizeof(buf), 0);
             if (n <= 0) {
-                return;
+                return false;
             }
             request.append(buf, static_cast<size_t>(n));
         }
+
+        if (request.find("\r\n\r\n") == std::string::npos && !first) {
+            return false;  // an idle keep-alive connection, not a request
+        }
+        this->requests_.fetch_add(1);
 
         const Response& resp = this->response_;
         const bool endless = !resp.infinite_pattern.empty();
@@ -469,9 +494,9 @@ private:
         if (!endless && !resp.stall_after_body) {
             head += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
         }
-        head += "Connection: close\r\n\r\n";
+        head += resp.keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
         if (!this->send_all(conn, reinterpret_cast<const uint8_t*>(head.data()), head.size())) {
-            return;
+            return false;
         }
 
         // Finite body, optionally throttled
@@ -480,7 +505,7 @@ private:
         while (off < resp.body.size() && this->running_.load()) {
             size_t n = std::min(chunk, resp.body.size() - off);
             if (!this->send_all(conn, resp.body.data() + off, n)) {
-                return;
+                return false;
             }
             off += n;
             if (resp.chunk_delay_ms > 0) {
@@ -496,12 +521,13 @@ private:
         // Endless tail: keep streaming until the client disconnects or stop()
         while (endless && this->running_.load()) {
             if (!this->send_all(conn, resp.infinite_pattern.data(), resp.infinite_pattern.size())) {
-                return;
+                return false;
             }
             if (resp.chunk_delay_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(resp.chunk_delay_ms));
             }
         }
+        return true;
     }
 
     // Struct fields
@@ -511,6 +537,7 @@ private:
     // size_t / atomic fields
     std::atomic<size_t> bytes_sent_{0};
     std::atomic<int> connections_{0};
+    std::atomic<int> requests_{0};
     /// @brief Accepted connection currently being served, or -1; see stop()
     std::atomic<int> conn_fd_{-1};
     std::atomic<bool> client_disconnected_{false};
@@ -2523,6 +2550,102 @@ static bool test_persistent_threads_stop_and_destroy() {
     return true;
 }
 
+static bool test_persistent_threads_reader_recovers_after_failure() {
+    // A persistent reader keeps one HTTP client for its whole life and only closes it between
+    // playbacks. A request that fails on the HTTP status, or connects fine but serves
+    // something undecodable, must leave that client ready for the next URL: each good
+    // playback after a failure has to come out bit-exact.
+    DecoderConfig config;
+    config.persistent_threads = true;
+
+    TestHttpServer::Response missing;
+    missing.status = "404 Not Found";
+    missing.content_type = "text/plain";
+    missing.body = {'n', 'o', 'p', 'e'};
+    TestHttpServer missing_server;
+    CHECK(missing_server.start(missing));
+
+    const char* m3u = "#EXTM3U\nhttp://radio.example/real-stream\n";
+    TestHttpServer::Response playlist;
+    playlist.content_type = "audio/mpegurl";
+    playlist.body.assign(m3u, m3u + std::strlen(m3u));
+    TestHttpServer playlist_server;
+    CHECK(playlist_server.start(playlist));
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response good;
+    good.content_type = "audio/wav";
+    good.body = make_wav(2, 44100, 4096, &payload, 0xEEEE5555);
+    good.chunk_size = 1024;
+    TestHttpServer good_server;
+    CHECK(good_server.start(good));
+
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+
+    const std::string failing_urls[] = {missing_server.url("/gone.mp3"),
+                                        playlist_server.url("/listen.m3u")};
+    for (int round = 0; round < 2; ++round) {
+        for (const std::string& url : failing_urls) {
+            listener.reset_capture();
+            CHECK(src.play_url(url));
+            CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::FAILED); }));
+            CHECK(!listener.saw_state(DecoderState::PLAYING));
+            CHECK_EQ(listener.pcm_size(), 0u);
+            src.stop();
+
+            listener.reset_capture();
+            CHECK(src.play_url(good_server.url("/stream")));
+            CHECK(pump_to_completion(src, listener));
+            CHECK(!listener.saw_state(DecoderState::FAILED));
+            CHECK(src.state() == DecoderState::IDLE);
+            CHECK(listener.pcm() == payload);
+        }
+    }
+
+    missing_server.stop();
+    playlist_server.stop();
+    good_server.stop();
+    return true;
+}
+
+static bool test_persistent_threads_reader_reuses_connection() {
+    // A persistent reader keeps its HTTP client between playbacks, so a keep-alive
+    // connection from one playback carries the next. Two finite playbacks of the same URL
+    // must both come out bit-exact over a single connection; a client rebuilt per playback
+    // would open a second one.
+    DecoderConfig config;
+    config.persistent_threads = true;
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 4096, &payload, 0xFFFF6666);
+    resp.chunk_size = 1024;
+    resp.keep_alive = true;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+
+    for (int playback = 0; playback < 2; ++playback) {
+        listener.reset_capture();
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(src.state() == DecoderState::IDLE);
+        CHECK(listener.pcm() == payload);
+    }
+    CHECK_EQ(server.requests(), 2);
+    CHECK_EQ(server.connections(), 1);
+
+    server.stop();
+    return true;
+}
+
 static const TestCase TESTS[] = {
     {"detect_content_type", test_detect_content_type},
     {"detect_url_extension", test_detect_url_extension},
@@ -2564,6 +2687,10 @@ static const TestCase TESTS[] = {
      test_persistent_threads_reuse_persistent_ring_buffer},
     {"persistent_threads_restart_after_stop", test_persistent_threads_restart_after_stop},
     {"persistent_threads_stop_and_destroy", test_persistent_threads_stop_and_destroy},
+    {"persistent_threads_reader_recovers_after_failure",
+     test_persistent_threads_reader_recovers_after_failure},
+    {"persistent_threads_reader_reuses_connection",
+     test_persistent_threads_reader_reuses_connection},
 };
 
 int main(int argc, char* argv[]) {

@@ -95,6 +95,8 @@ public:
     /// The sniffed bytes stay in the ring buffer as ordinary stream data.
     /// @note set_sink() must have been called, with an empty ring buffer that no consumer
     /// is reading yet.
+    /// @note May be called again once a stream has ended (run() returned FINISHED or FAILED,
+    /// or the caller simply stopped calling it). The HTTP client is reused across streams.
     /// @param url HTTP or HTTPS URL to read from
     /// @return true on successful connection
     bool start_url(const std::string& url);
@@ -103,6 +105,9 @@ public:
     /// @note Call in a loop until the return value is not READING.
     /// @return Current reader state after this iteration
     AudioReaderState run();
+
+    /// @brief Ends the current stream, if any, keeping the HTTP client for the next one
+    void finish_stream();
 
 private:
     /// @brief Reads initial body bytes into the ring buffer and detects the file type
@@ -130,6 +135,10 @@ private:
 
     // 8-bit fields
     AudioFileType file_type_{AudioFileType::NONE};
+
+    // bool fields
+    /// @brief True between a successful start_url() and the end of that stream
+    bool streaming_{false};
 };
 
 }  // namespace micro_decoder
