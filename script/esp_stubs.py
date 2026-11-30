@@ -137,6 +137,12 @@ typedef struct esp_http_client_event {
 typedef esp_err_t (*http_event_handle_cb)(esp_http_client_event_t *evt);
 
 typedef enum {
+    HTTP_TRANSPORT_UNKNOWN = 0x0,
+    HTTP_TRANSPORT_OVER_TCP,
+    HTTP_TRANSPORT_OVER_SSL,
+} esp_http_client_transport_t;
+
+typedef enum {
     HTTP_AUTH_TYPE_NONE = 0,
     HTTP_AUTH_TYPE_BASIC,
     HTTP_AUTH_TYPE_DIGEST,
@@ -177,6 +183,7 @@ esp_err_t esp_http_client_set_password(esp_http_client_handle_t client, const ch
 esp_err_t esp_http_client_set_authtype(esp_http_client_handle_t client, esp_http_client_auth_type_t auth_type);
 esp_err_t esp_http_client_reset_redirect_counter(esp_http_client_handle_t client);
 esp_err_t esp_http_client_clear_response_buffer(esp_http_client_handle_t client);
+esp_http_client_transport_t esp_http_client_get_transport_type(esp_http_client_handle_t client);
 esp_err_t esp_http_client_close(esp_http_client_handle_t client);
 esp_err_t esp_http_client_cleanup(esp_http_client_handle_t client);
 

@@ -32,6 +32,11 @@ static constexpr const char* TAG = "micro_decoder.http_client";
 static constexpr uint8_t MAX_REDIRECTIONS = 5;
 static constexpr uint8_t MAX_HEADER_ATTEMPTS = HTTP_MAX_CONNECT_ATTEMPTS;
 
+/// @brief Timeout esp_http_client_init() substitutes for a timeout_ms of zero
+/// esp_http_client_set_timeout_ms() stores zero as is, so a reused handle has to be given the
+/// substituted value explicitly to behave like a fresh one.
+static constexpr uint32_t ESP_HTTP_DEFAULT_TIMEOUT_MS = 5000;
+
 /// @brief Builds the Host header value esp_http_client_init() would derive from url
 /// The URL's authority, without userinfo and without a ":80" or ":443" port, which
 /// esp_http_client also leaves out. IPv6 literals keep the brackets they have in the URL.
@@ -94,7 +99,10 @@ public:
         cfg.user_data = this;
         cfg.buffer_size = static_cast<int>(request.rx_buffer_size);
         cfg.keep_alive_enable = true;
-        cfg.timeout_ms = static_cast<int>(request.connect_timeout_ms);
+        const uint32_t connect_timeout_ms = request.connect_timeout_ms == 0
+                                                ? ESP_HTTP_DEFAULT_TIMEOUT_MS
+                                                : request.connect_timeout_ms;
+        cfg.timeout_ms = static_cast<int>(connect_timeout_ms);
         if (!request.user_agent.empty()) {
             cfg.user_agent = request.user_agent.c_str();
         }
@@ -110,7 +118,7 @@ public:
         }
 
         if (this->client_ != nullptr) {
-            if (!this->reset_for(request)) {
+            if (!this->reset_for(request.url, connect_timeout_ms)) {
                 // Fall back to a fresh handle rather than fail the playback
                 this->cleanup();
             }
@@ -281,9 +289,10 @@ private:
     /// @note Settings fixed at esp_http_client_init() time (receive buffer, User-Agent, TLS
     /// certificates) carry over from the request the handle was created for, which callers
     /// keep unchanged across opens; see HttpClient::open().
-    /// @param request Connection settings for the next open
+    /// @param url URL of the next request
+    /// @param connect_timeout_ms Connect and header-fetch timeout for the next request
     /// @return true if the handle is ready to open, false if it should be replaced
-    bool reset_for(const HttpRequest& request) {
+    bool reset_for(const std::string& url, uint32_t connect_timeout_ms) {
         // set_url() only overwrites credentials when the new URL carries some, so clear any
         // a previous URL left behind rather than send them to this host
         esp_http_client_set_username(this->client_, nullptr);
@@ -292,16 +301,25 @@ private:
         // A previous request may have followed redirects to another URL, and switched to
         // the read timeout once its headers were in
         esp_http_client_reset_redirect_counter(this->client_);
-        esp_http_client_set_timeout_ms(this->client_, static_cast<int>(request.connect_timeout_ms));
-        esp_err_t err = esp_http_client_set_url(this->client_, request.url.c_str());
+        esp_http_client_set_timeout_ms(this->client_, static_cast<int>(connect_timeout_ms));
+        const esp_http_client_transport_t old_transport =
+            esp_http_client_get_transport_type(this->client_);
+        esp_err_t err = esp_http_client_set_url(this->client_, url.c_str());
         if (err != ESP_OK) {
             MD_LOGW(TAG, "Could not reuse HTTP client: %s", esp_err_to_name(err));
+            return false;
+        }
+        // The handle keeps the transport (TCP or TLS) it picked on its first connect: ESP-IDF
+        // 6.x, and 5.5 with custom transports enabled, only choose one while none is set, and
+        // nothing clears it. Changing scheme needs a fresh handle.
+        if (esp_http_client_get_transport_type(this->client_) != old_transport) {
+            MD_LOGD(TAG, "URL scheme changed; replacing the HTTP client");
             return false;
         }
         // set_url() rewrites Host only when the host name changes, and then without the
         // port, so a change of port alone (one server's 8123 to another's 8097 on the same
         // box) would keep the old header. Set it the way esp_http_client_init() would.
-        const std::string host = host_header_for(request.url);
+        const std::string host = host_header_for(url);
         if (host.empty() ||
             esp_http_client_set_header(this->client_, "Host", host.c_str()) != ESP_OK) {
             MD_LOGW(TAG, "Could not set the Host header on a reused HTTP client");
