@@ -1667,25 +1667,58 @@ struct TestCase {
 // ============================================================================
 
 /// CaptureListener that also records which thread delivered each playback's audio
+/// A thread is identified by a token drawn once per thread lifetime rather than by
+/// std::thread::id, which the platform may hand to a new thread once the old one is
+/// joined: one-shot workers would then all look like a single persistent one.
 class ThreadIdListener : public CaptureListener {
 public:
     size_t on_audio_write(const uint8_t* data, size_t length, uint32_t timeout_ms) override {
         {
             std::lock_guard<std::mutex> lock(this->id_mtx_);
-            this->decoder_ids_.insert(std::this_thread::get_id());
+            this->decoder_tokens_.insert(thread_token());
         }
         return CaptureListener::on_audio_write(data, length, timeout_ms);
     }
 
     size_t distinct_decoder_threads() const {
         std::lock_guard<std::mutex> lock(this->id_mtx_);
-        return this->decoder_ids_.size();
+        return this->decoder_tokens_.size();
     }
 
 private:
+    /// @brief Returns a value unique to the calling thread's lifetime
+    static uint64_t thread_token() {
+        static std::atomic<uint64_t> next_token{1};
+        thread_local uint64_t token = next_token.fetch_add(1, std::memory_order_relaxed);
+        return token;
+    }
+
     mutable std::mutex id_mtx_;
-    std::set<std::thread::id> decoder_ids_;
+    std::set<uint64_t> decoder_tokens_;
 };
+
+static bool test_thread_token_detects_one_shot_threads() {
+    // Control for the persistent-thread tests: with the default one-shot workers,
+    // every playback runs on a new decoder thread, and ThreadIdListener must tell
+    // them apart even when the platform reuses the joined thread's id.
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload);
+
+    ThreadIdListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+
+    static constexpr size_t PLAYBACKS = 4;
+    for (size_t i = 0; i < PLAYBACKS; ++i) {
+        // Keeps the thread tokens; clears the states pump_to_completion() watches
+        listener.reset_capture();
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(listener.pcm() == payload);
+    }
+    CHECK_EQ(listener.distinct_decoder_threads(), PLAYBACKS);
+    return true;
+}
 
 static bool run_persistent_threads_reuse(bool persistent_ring_buffer) {
     // With persistent_threads, one decoder thread must serve buffer and URL
@@ -1906,6 +1939,7 @@ static const TestCase TESTS[] = {
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_reader_stops_on_decoder_exit", test_play_url_reader_stops_on_decoder_exit},
+    {"thread_token_detects_one_shot_threads", test_thread_token_detects_one_shot_threads},
     {"persistent_threads_reuse", test_persistent_threads_reuse},
     {"persistent_threads_reuse_persistent_ring_buffer",
      test_persistent_threads_reuse_persistent_ring_buffer},
