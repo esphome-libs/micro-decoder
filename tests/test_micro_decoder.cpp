@@ -1687,12 +1687,15 @@ private:
     std::set<std::thread::id> decoder_ids_;
 };
 
-static bool test_persistent_threads_reuse() {
+static bool run_persistent_threads_reuse(bool persistent_ring_buffer) {
     // With persistent_threads, one decoder thread must serve buffer and URL
     // playbacks alike across the object's lifetime, and every playback must
-    // still come out bit-exact with its own on_stream_info.
+    // still come out bit-exact with its own on_stream_info. With a persistent
+    // ring buffer as well, the buffer is reset between playbacks while both
+    // threads stay alive instead of being freed and reallocated.
     DecoderConfig config;
     config.persistent_threads = true;
+    config.persistent_ring_buffer = persistent_ring_buffer;
 
     std::vector<uint8_t> payload_a;
     std::vector<uint8_t> wav_a = make_wav(2, 44100, 2048, &payload_a, 0xAAAA1111);
@@ -1756,6 +1759,69 @@ static bool test_persistent_threads_reuse() {
     CHECK_EQ(listener.distinct_decoder_threads(), 1u);
 
     server.stop();
+    return true;
+}
+
+static bool test_persistent_threads_reuse() {
+    return run_persistent_threads_reuse(false);
+}
+
+static bool test_persistent_threads_reuse_persistent_ring_buffer() {
+    return run_persistent_threads_reuse(true);
+}
+
+static bool test_persistent_threads_restart_after_stop() {
+    // Stopping a URL playback mid-stream with both the threads and the ring buffer
+    // kept leaves stale bytes in the buffer and the reader possibly waiting for space.
+    // The next URL playback on the same parked threads must start from a clean
+    // buffer: bit-exact output, with nothing carried over from the stopped stream.
+    DecoderConfig config;
+    config.persistent_threads = true;
+    config.persistent_ring_buffer = true;
+    config.ring_buffer_size = 4096;  // small, so the stopped stream fills it
+
+    TestHttpServer::Response live_resp;
+    live_resp.content_type = "audio/wav";
+    live_resp.body = make_wav_header(2, 44100, 0x7FFFFFF0);  // claims a ~2 GiB payload
+    live_resp.infinite_pattern = make_pcm(2, 512);
+    TestHttpServer live_server;
+    CHECK(live_server.start(live_resp));
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response finite_resp;
+    finite_resp.content_type = "audio/wav";
+    finite_resp.body = make_wav(1, 8000, 4096, &payload, 0xDDDD4444);
+    finite_resp.chunk_size = 1024;
+    TestHttpServer finite_server;
+    CHECK(finite_server.start(finite_resp));
+
+    ThreadIdListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+
+    for (int round = 0; round < 3; ++round) {
+        listener.reset_capture();
+        CHECK(src.play_url(live_server.url("/live")));
+        CHECK(pump_until(src, [&]() {
+            return listener.saw_state(DecoderState::PLAYING) && listener.pcm_size() > 0;
+        }));
+        src.stop();
+        CHECK(src.state() == DecoderState::IDLE);
+
+        listener.reset_capture();
+        CHECK(src.play_url(finite_server.url("/stream")));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(src.state() == DecoderState::IDLE);
+        std::vector<AudioStreamInfo> infos = listener.infos();
+        CHECK_EQ(infos.size(), 1u);
+        CHECK(infos[0] == AudioStreamInfo(16, 1, 8000));
+        CHECK(listener.pcm() == payload);
+        CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+    }
+
+    live_server.stop();
+    finite_server.stop();
     return true;
 }
 
@@ -1841,6 +1907,9 @@ static const TestCase TESTS[] = {
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_reader_stops_on_decoder_exit", test_play_url_reader_stops_on_decoder_exit},
     {"persistent_threads_reuse", test_persistent_threads_reuse},
+    {"persistent_threads_reuse_persistent_ring_buffer",
+     test_persistent_threads_reuse_persistent_ring_buffer},
+    {"persistent_threads_restart_after_stop", test_persistent_threads_restart_after_stop},
     {"persistent_threads_stop_and_destroy", test_persistent_threads_stop_and_destroy},
 };
 
