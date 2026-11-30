@@ -83,27 +83,20 @@ bool AudioReader::start_url(const std::string& url) {
     this->file_type_ = detect_audio_file_type(
         resp.content_type.empty() ? nullptr : resp.content_type.c_str(), url.c_str());
 
-    // Sniff the stream content when the headers are inconclusive, and when they
-    // name an Ogg type: the container MIME type does not identify the codec, so
-    // audio/ogg defaults to Vorbis even when the stream is actually Opus. A
-    // conclusive sniff wins; an inconclusive one keeps the header result.
-    // One check per Ogg codec, since each enumerator only exists when its codec is built in
-    bool sniff = this->file_type_ == AudioFileType::NONE;
-#ifdef MICRO_DECODER_CODEC_OPUS
-    if (this->file_type_ == AudioFileType::OPUS) {
-        sniff = true;
-    }
-#endif
-#ifdef MICRO_DECODER_CODEC_VORBIS
-    if (this->file_type_ == AudioFileType::VORBIS) {
-        sniff = true;
-    }
-#endif
-    if (sniff) {
-        AudioFileType sniffed = this->sniff_content();
-        if (sniffed != AudioFileType::NONE) {
-            this->file_type_ = sniffed;
+    // Check the stream's first bytes as well, and let a conclusive result win. Headers can
+    // only guess: audio/ogg names a container, not the codec inside it, servers mislabel
+    // streams, and a URL extension can contradict the Content-Type. Every signature is
+    // specific enough that a correctly labelled stream never matches a different format.
+    // An inconclusive sniff keeps the header result; that covers MP3 radio, which a
+    // listener usually joins mid-frame, with no tag or frame header at the start.
+    AudioFileType sniffed = this->sniff_content();
+    if (sniffed != AudioFileType::NONE) {
+        if (this->file_type_ != AudioFileType::NONE && this->file_type_ != sniffed) {
+            MD_LOGD(TAG, "Content is %s, overriding %s from the headers",
+                    audio_file_type_to_string(sniffed),
+                    audio_file_type_to_string(this->file_type_));
         }
+        this->file_type_ = sniffed;
     }
 
     if (this->file_type_ == AudioFileType::NONE) {
@@ -125,9 +118,11 @@ AudioFileType AudioReader::sniff_content() {
     // with no staging buffer and no copy. Nothing consumes them early, since the decoder
     // only starts reading once start_url() has returned.
     //
-    // Loop until the region is full, EOF (streams shorter than the region are sniffed
-    // as-is), a read error, or timeout. Any read progress resets the timeout so trickling
-    // servers are not cut off.
+    // Loop until the format is recognized, the region is full, EOF (streams shorter than
+    // the region are sniffed as-is), a read error, or timeout. Stopping at the first match
+    // is safe because every signature is decided by the bytes it has already seen: a
+    // longer prefix never changes the answer. Any read progress resets the timeout so
+    // trickling servers are not cut off.
     if (this->ring_buffer_ == nullptr) {
         return AudioFileType::NONE;
     }
@@ -136,6 +131,7 @@ AudioFileType AudioReader::sniff_content() {
     this->ring_buffer_->write_acquire(&region, &region_len, DETECT_CONTENT_RECOMMENDED_BYTES, 0);
 
     size_t staged = 0;
+    AudioFileType sniffed = AudioFileType::NONE;
     uint64_t deadline = now_ms() + this->request_.connect_timeout_ms;
 
     while (staged < region_len) {
@@ -159,6 +155,10 @@ AudioFileType AudioReader::sniff_content() {
         }
         if (received > 0) {
             staged += static_cast<size_t>(received);
+            sniffed = detect_audio_file_type_from_content(region, staged);
+            if (sniffed != AudioFileType::NONE) {
+                break;
+            }
             deadline = now_ms() + this->request_.connect_timeout_ms;
             continue;
         }
@@ -173,7 +173,6 @@ AudioFileType AudioReader::sniff_content() {
         std::this_thread::sleep_for(std::chrono::milliseconds(SNIFF_POLL_MS));
     }
 
-    AudioFileType sniffed = detect_audio_file_type_from_content(region, staged);
     // Publish whatever was read, even if detection failed and start_url() is about to give
     // up: the ring buffer is reset before its next use anyway
     this->ring_buffer_->write_commit(staged);

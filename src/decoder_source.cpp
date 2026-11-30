@@ -18,7 +18,6 @@
 #include "audio_reader.h"
 #include "micro_decoder/types.h"
 #include "platform/event_flags.h"
-#include "platform/http_client.h"
 #include "platform/logging.h"
 #include "platform/thread.h"
 #include "ring_buffer.h"
@@ -434,15 +433,15 @@ struct DecoderSource::Impl {
 
     /// @brief Waits for the reader, then runs the decode loop for URL-based playback
     void decode_url_stream() {
-        // Wait for the reader to signal file type or error. http_timeout_ms bounds one connect
-        // and header-fetch cycle, and the reader spends up to HTTP_MAX_CONNECT_ATTEMPTS of
-        // them, so waiting for a single cycle would give up partway through a legitimate
-        // retry sequence and fail a stream the reader was still fetching.
-        static constexpr uint32_t WAIT_MARGIN_MS = 2000;
-        uint32_t connect_budget_ms = this->config.http_timeout_ms * HTTP_MAX_CONNECT_ATTEMPTS;
-        uint32_t bits =
-            this->event_flags.wait(FLAG_READER_READY | FLAG_READER_ERROR | FLAG_COMMAND_STOP, false,
-                                   false, connect_budget_ms + WAIT_MARGIN_MS);
+        // Wait for the reader to report a file type or an error. No timeout here: the reader
+        // keeps its own time (connect attempts, the content sniff's deadline) and always
+        // reports one or the other before it exits, and stop() wakes this wait through
+        // FLAG_COMMAND_STOP. A second clock here could only fail a stream the reader is
+        // still making progress on, such as a slow server trickling in its first bytes.
+        // FLAG_READER_EXITED is a backstop in case the reader ever exits without reporting.
+        uint32_t bits = this->event_flags.wait(
+            FLAG_READER_READY | FLAG_READER_ERROR | FLAG_COMMAND_STOP | FLAG_READER_EXITED, false,
+            false, WAIT_FOREVER_MS);
 
         if (bits & FLAG_COMMAND_STOP) {
             return;
@@ -452,9 +451,9 @@ struct DecoderSource::Impl {
             return;
         }
         if ((bits & FLAG_READER_READY) == 0) {
-            // The wait timed out. Falling through would decode with whatever file type was
-            // left over from an earlier playback.
-            MD_LOGE(TAG, "Timed out waiting for the reader to report a file type");
+            // Falling through would decode with whatever file type was left over from an
+            // earlier playback
+            MD_LOGE(TAG, "Reader exited without reporting a file type");
             this->event_flags.set(FLAG_DECODER_FAILED);
             return;
         }

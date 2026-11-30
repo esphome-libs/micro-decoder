@@ -89,11 +89,10 @@ public:
     }
 
     /// @brief Starts reading from an HTTP URL. Determines the file type from
-    /// the Content-Type header, the URL extension, or the initial stream bytes.
-    /// When the headers are inconclusive or name an Ogg type (the container MIME
-    /// type does not identify the codec), the first body bytes are read into the
-    /// ring buffer and sniffed there; a conclusive sniff wins. The sniffed bytes
-    /// stay in the ring buffer as ordinary stream data.
+    /// the Content-Type header, the URL extension, and the initial stream bytes.
+    /// The first body bytes are read into the ring buffer and sniffed there; a
+    /// conclusive sniff wins over the headers, and an inconclusive one keeps them.
+    /// The sniffed bytes stay in the ring buffer as ordinary stream data.
     /// @note set_sink() must have been called, with an empty ring buffer that no consumer
     /// is reading yet.
     /// @param url HTTP or HTTPS URL to read from
@@ -108,9 +107,9 @@ public:
 private:
     /// @brief Reads initial body bytes into the ring buffer and detects the file type
     /// from them
-    /// Reads until DETECT_CONTENT_RECOMMENDED_BYTES have arrived (or EOF, a read
-    /// error, or the HTTP timeout elapses without progress), then sniffs whatever
-    /// arrived and commits it to the ring buffer as ordinary stream data.
+    /// Reads until the bytes so far identify the format, DETECT_CONTENT_RECOMMENDED_BYTES
+    /// have arrived, EOF, a read error, or the HTTP timeout elapses without progress, then
+    /// commits what arrived to the ring buffer as ordinary stream data.
     /// @return Detected audio file type, or AudioFileType::NONE if inconclusive
     AudioFileType sniff_content();
 

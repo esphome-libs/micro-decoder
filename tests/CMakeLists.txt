@@ -107,6 +107,8 @@ set(DECODER_TESTS
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback
     play_url_content_sniff
+    play_url_slow_sniff
+    play_url_sniff_stops_at_match
     play_url_error_states
     play_url_stop_mid_stream
     play_url_stop_with_full_ring_buffer

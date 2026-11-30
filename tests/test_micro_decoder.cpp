@@ -1797,6 +1797,27 @@ static bool test_play_url_content_sniff() {
         server.stop();
     }
 
+    // A Content-Type naming a different known format: the content still wins, so a
+    // mislabelled stream (here WAV served as audio/mpeg) reaches the right decoder
+    {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/mpeg";
+        resp.body = wav;
+        TestHttpServer server;
+        CHECK(server.start(resp));
+
+        CaptureListener listener;
+        DecoderSource src;
+        src.set_listener(&listener);
+        CHECK(src.play_url(server.url("/stream.mp3")));
+        CHECK(pump_to_completion(src, listener));
+
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(listener.pcm() == payload);
+        src.stop();
+        server.stop();
+    }
+
     // Stream shorter than the recommended sniff size: EOF ends the sniff and
     // detection still succeeds on what arrived
     {
@@ -1871,6 +1892,75 @@ static bool test_play_url_content_sniff() {
         src.stop();
         server.stop();
     }
+    return true;
+}
+
+static bool test_play_url_slow_sniff() {
+    // The reader sniffs the first body bytes before it reports the file type, and a slow
+    // server can stretch that well past the time connecting takes. The decoder must keep
+    // waiting for as long as the reader makes progress (regression: it gave up after
+    // http_timeout_ms * HTTP_MAX_CONNECT_ATTEMPTS + 2 s and failed the stream).
+    //
+    // With http_timeout_ms = 500 that old limit was 5 s. One byte every 100 ms keeps each
+    // gap well inside the sniff's own 500 ms no-progress deadline, and bytes that match no
+    // signature keep the sniff going for its full 64-byte window: about 6.4 s.
+    DecoderConfig config;
+    config.http_timeout_ms = 500;
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/mpeg";  // MP3 radio joined mid-frame: no tag, no frame sync
+    resp.body.assign(256, 0xA5);
+    resp.chunk_size = 1;
+    resp.chunk_delay_ms = 100;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/live")));
+    // The decoder starts (PLAYING) once the reader reports MP3 from the header. The bytes
+    // are not real MP3, so it may fail later; what matters is that it got that far.
+    CHECK(pump_until(
+        src,
+        [&]() {
+            return listener.saw_state(DecoderState::PLAYING) ||
+                   listener.saw_state(DecoderState::FAILED);
+        },
+        20000));
+    CHECK(listener.saw_state(DecoderState::PLAYING));
+
+    src.stop();
+    server.stop();
+    return true;
+}
+
+static bool test_play_url_sniff_stops_at_match() {
+    // The sniff stops as soon as the bytes so far identify the format, rather than
+    // waiting for its whole 64-byte window. Here the first chunk is a WAV header plus a
+    // few bytes of audio (48 bytes), and the next one comes 2 s later: playback must
+    // start without waiting for it.
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(1, 8000, 64, &payload);
+
+    TestHttpServer::Response resp;
+    resp.content_type = "application/octet-stream";
+    resp.body = wav;
+    resp.chunk_size = 48;
+    resp.chunk_delay_ms = 2000;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+    uint64_t start = now_ms();
+    CHECK(src.play_url(server.url("/live")));
+    CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::PLAYING); }, 5000));
+    CHECK(now_ms() - start < 1000);
+
+    src.stop();
+    server.stop();
     return true;
 }
 
@@ -2338,6 +2428,8 @@ static const TestCase TESTS[] = {
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
     {"play_url_content_sniff", test_play_url_content_sniff},
+    {"play_url_slow_sniff", test_play_url_slow_sniff},
+    {"play_url_sniff_stops_at_match", test_play_url_sniff_stops_at_match},
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
     {"play_url_stop_with_full_ring_buffer", test_play_url_stop_with_full_ring_buffer},
