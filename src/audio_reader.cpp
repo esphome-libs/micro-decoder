@@ -87,14 +87,19 @@ bool AudioReader::start_url(const std::string& url) {
     // name an Ogg type: the container MIME type does not identify the codec, so
     // audio/ogg defaults to Vorbis even when the stream is actually Opus. A
     // conclusive sniff wins; an inconclusive one keeps the header result.
-    bool header_is_ogg = false;
+    // One check per Ogg codec, since each enumerator only exists when its codec is built in
+    bool sniff = this->file_type_ == AudioFileType::NONE;
 #ifdef MICRO_DECODER_CODEC_OPUS
-    header_is_ogg = header_is_ogg || this->file_type_ == AudioFileType::OPUS;
+    if (this->file_type_ == AudioFileType::OPUS) {
+        sniff = true;
+    }
 #endif
 #ifdef MICRO_DECODER_CODEC_VORBIS
-    header_is_ogg = header_is_ogg || this->file_type_ == AudioFileType::VORBIS;
+    if (this->file_type_ == AudioFileType::VORBIS) {
+        sniff = true;
+    }
 #endif
-    if (this->file_type_ == AudioFileType::NONE || header_is_ogg) {
+    if (sniff) {
         AudioFileType sniffed = this->sniff_content();
         if (sniffed != AudioFileType::NONE) {
             this->file_type_ = sniffed;
