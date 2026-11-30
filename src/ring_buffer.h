@@ -31,9 +31,9 @@ namespace micro_decoder {
  * @brief Single-producer/single-consumer byte ring buffer that owns its storage
  *
  * Exactly one thread may produce and exactly one may consume. Each side owns one index and
- * only reads the other's, so no lock is taken to move data. Each commit and release also
- * sets a wake-up bit in an event group, which is how a side that is asleep waiting for
- * data or space learns there is some.
+ * only reads the other's, so publishing data or space needs no lock. Each commit and
+ * release does then take an event group's lock to set a wake-up bit, which is how a side
+ * that is asleep waiting for data or space learns there is some.
  *
  * Both sides work directly on the storage. The producer asks for a writable region, fills
  * it (for example by handing it to a socket read), and commits what it wrote. The consumer
@@ -140,6 +140,7 @@ public:
     void receive_release();
 
     /// @brief Returns the number of bytes available to read
+    /// @note Consumer thread only. It may undercount, by data committed after it looked.
     /// @return Number of bytes available to read
     size_t available() const;
 

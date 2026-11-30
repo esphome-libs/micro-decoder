@@ -15,7 +15,7 @@ DecoderSource          -- public entry point (pImpl)
     └── DecoderListener::on_audio_write()  -- caller-supplied callback
 ```
 
-**Data flow (HTTP):** `HttpClient -> RingBuffer -> AudioDecoder -> DecoderListener` (the HTTP client writes into ring buffer storage; microDecoder makes no intermediate copy)
+**Data flow (HTTP):** `HttpClient -> RingBuffer -> AudioDecoder -> DecoderListener` (the reader hands ring buffer storage straight to the HTTP client; no staging buffer)
 
 **Data flow (buffer):** `const uint8_t* -> AudioDecoder -> DecoderListener`
 
@@ -34,7 +34,7 @@ src/
   decoder_source.cpp     - thread lifecycle and orchestration
   audio_decoder.{h,cpp}  - FLAC/MP3/Opus/Vorbis/WAV decode loop
   audio_reader.{h,cpp}   - HTTP → RingBuffer
-  ring_buffer.{h,cpp}    - lock-free SPSC byte ring buffer; owns storage, zero-copy on both sides
+  ring_buffer.{h,cpp}    - SPSC byte ring buffer; owns storage, zero-copy on both sides, no lock to move data
   md_transfer_buffer.{h,cpp} - flat staging buffer with start-pointer + length cursors (decoder output)
   types.cpp              - AudioStreamInfo, detect_audio_file_type, audio_file_type_to_string
   platform/

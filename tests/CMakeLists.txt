@@ -85,14 +85,11 @@ set(DECODER_TESTS
     detect_url_extension
     stream_info
     transfer_buffer
-    ring_buffer_basic
-    ring_buffer_threaded
     ring_buffer_write_acquire
     ring_buffer_threaded_zero_copy
     ring_buffer_ping_pong
     ring_buffer_one_byte_stream
     ring_buffer_wake_writer
-    ring_buffer_reset_between_live_threads
     event_flags
     play_buffer_validation
     play_buffer_passthrough
@@ -103,6 +100,7 @@ set(DECODER_TESTS
     destructor_while_playing
     play_url_stream
     play_url_small_ring_buffer
+    play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback
     play_url_error_states
     play_url_stop_mid_stream

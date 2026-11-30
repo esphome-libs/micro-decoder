@@ -31,6 +31,10 @@ static constexpr uint32_t FLAG_WAKE = (1U << 2);
 
 // Sleeping and waking
 //
+// The data itself moves without a lock: each side stores only its own index and reads the
+// other's. Sleeping and waking go through the event group, whose lock is taken on every
+// commit and release.
+//
 // Each side publishes its index and then sets the other side's bit, every time. A side with
 // nothing to do clears its own bit, looks at the other side's index again, and sleeps on the
 // bit only if there is still nothing. The event group's lock puts the clear and any set in a
@@ -46,10 +50,11 @@ static constexpr uint32_t FLAG_WAKE = (1U << 2);
 // next wait short. That is why the acquire calls may return empty-handed before their
 // timeout. It costs at most one extra pass per set, and never loses data.
 //
-// wake_writer() uses its own bit rather than a flag in memory. The producer consumes it with
-// a clear under the same lock, so whatever the caller posted before setting it is visible to
-// the producer by the time write_acquire() returns, with no read-modify-write on memory of
-// ours (which on the original ESP32 is not safe if it lands in PSRAM).
+// wake_writer() sets a bit of its own, which the producer's wait for space also watches. The
+// wait consumes it on the way out (clear on exit), under the same lock that set it, so
+// whatever the caller posted before calling wake_writer() is visible to the producer once
+// that wait returns. A request that arrives when the producer is not about to sleep stays
+// set and cuts its next wait short instead.
 
 // ============================================================================
 // RingBuffer
@@ -106,20 +111,15 @@ void RingBuffer::write_acquire(uint8_t** data, size_t* acquired_len, size_t max_
         this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
 
     if (free_bytes == 0 && timeout_ms > 0) {
-        // Drop any stale space bit, and take a pending wake_writer() request with it in the
-        // same locked step. A request means: do not sleep at all.
-        uint32_t before = this->flags_.clear(FLAG_SPACE | FLAG_WAKE);
-        if ((before & FLAG_WAKE) == 0) {
+        // Drop any stale space bit, then look again before sleeping. A pending wake_writer()
+        // bit is left alone so that the wait below returns at once and consumes it.
+        this->flags_.clear(FLAG_SPACE);
+        free_bytes =
+            this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
+        if (free_bytes == 0) {
+            this->flags_.wait(FLAG_SPACE | FLAG_WAKE, false, true, timeout_ms);
             free_bytes =
                 this->size_ - this->used(write_index, this->read_.load(std::memory_order_acquire));
-            if (free_bytes == 0) {
-                this->flags_.wait(FLAG_SPACE | FLAG_WAKE, false, false, timeout_ms);
-                // Consume a request that ended the wait, or that arrived just after it
-                // ended for another reason; the caller checks for its request either way
-                this->flags_.clear(FLAG_WAKE);
-                free_bytes = this->size_ -
-                             this->used(write_index, this->read_.load(std::memory_order_acquire));
-            }
         }
     }
 
