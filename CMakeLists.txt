@@ -63,7 +63,7 @@ if(ESP_IDF_BUILD)
         SRCS ${MICRO_DECODER_COMMON_SOURCES} ${MICRO_DECODER_ESP_SOURCES}
         INCLUDE_DIRS "include"
         PRIV_INCLUDE_DIRS "src" "src/esp"
-        REQUIRES esp_http_client pthread esp_ringbuf
+        REQUIRES esp_http_client pthread
         PRIV_REQUIRES mbedtls
     )
 

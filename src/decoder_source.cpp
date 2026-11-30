@@ -205,10 +205,9 @@ struct DecoderSource::Impl {
 
     /// @brief Reader thread entry point that streams from the URL in this->url
     void reader_thread_func() {
-        AudioReader reader(this->config.transfer_buffer_size, this->config.http_timeout_ms,
-                           this->config.http_read_timeout_ms, this->config.reader_write_timeout_ms,
-                           this->config.http_rx_buffer_size, this->config.http_user_agent,
-                           this->config.http_ca_certificate);
+        AudioReader reader(this->config.http_timeout_ms, this->config.http_read_timeout_ms,
+                           this->config.reader_write_timeout_ms, this->config.http_rx_buffer_size,
+                           this->config.http_user_agent, this->config.http_ca_certificate);
         reader.set_sink(&this->ring_buffer);
         // Connecting blocks for far longer than a body read, so let it be abandoned too
         reader.set_cancel_check(&Impl::reader_cancelled, this);

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 /// @file md_transfer_buffer.h
-/// @brief Flat byte buffer with start pointer and length cursors for staging data
-/// between HttpClient/RingBuffer and AudioDecoder
+/// @brief Flat byte buffer with start pointer and length cursors, used by AudioDecoder to
+/// stage decoded audio before it is handed to the listener
 
 #pragma once
 

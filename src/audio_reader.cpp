@@ -16,7 +16,6 @@
 
 #include "platform/logging.h"
 
-#include <algorithm>
 #include <utility>
 
 namespace micro_decoder {
@@ -33,30 +32,15 @@ static constexpr const char* TAG = "micro_decoder.audio_reader";
 /// block for several read timeouts.
 static constexpr size_t DEFAULT_RX_BUFFER_SIZE = 512;
 
-/// @brief Chooses the largest read to request per run() call
-/// The HTTP client keeps issuing socket reads until the request is filled, so asking for
-/// more than one receive buffer lets a single read block for several read timeouts. A zero
-/// receive buffer size means the platform picks it, so assume the platform default rather
-/// than the whole transfer buffer, which would drop the bound entirely.
-/// @param transfer_buffer_size Size of the reader's staging buffer in bytes
-/// @param http_rx_buffer_size Size of the HTTP client's receive buffer in bytes
-/// @return Maximum number of bytes to request from a single read
-static size_t compute_max_read_size(size_t transfer_buffer_size, size_t http_rx_buffer_size) {
-    size_t rx_buffer_size = http_rx_buffer_size == 0 ? DEFAULT_RX_BUFFER_SIZE : http_rx_buffer_size;
-    return std::min(rx_buffer_size, transfer_buffer_size);
-}
-
 // ============================================================================
 // AudioReader
 // ============================================================================
 
-AudioReader::AudioReader(size_t transfer_buffer_size, uint32_t http_timeout_ms,
-                         uint32_t http_read_timeout_ms, uint32_t write_timeout_ms,
-                         size_t http_rx_buffer_size, std::string user_agent,
-                         std::string ca_certificate)
-    : max_read_size_(compute_max_read_size(transfer_buffer_size, http_rx_buffer_size)),
-      write_timeout_ms_(write_timeout_ms),
-      allocation_ok_(this->transfer_buffer_.allocate(transfer_buffer_size)) {
+AudioReader::AudioReader(uint32_t http_timeout_ms, uint32_t http_read_timeout_ms,
+                         uint32_t write_timeout_ms, size_t http_rx_buffer_size,
+                         std::string user_agent, std::string ca_certificate)
+    : max_read_size_(http_rx_buffer_size == 0 ? DEFAULT_RX_BUFFER_SIZE : http_rx_buffer_size),
+      write_timeout_ms_(write_timeout_ms) {
     this->request_.user_agent = std::move(user_agent);
     this->request_.ca_certificate = std::move(ca_certificate);
     this->request_.rx_buffer_size = http_rx_buffer_size;
@@ -71,10 +55,6 @@ AudioReader::~AudioReader() {
 }
 
 bool AudioReader::start_url(const std::string& url) {
-    if (!this->allocation_ok_) {
-        MD_LOGE(TAG, "Transfer buffer allocation failed");
-        return false;
-    }
     this->file_type_ = AudioFileType::NONE;
     this->client_ = create_http_client();
     this->request_.url = url;
@@ -107,27 +87,21 @@ AudioReaderState AudioReader::run() {
         return AudioReaderState::FAILED;
     }
 
-    // Drain the transfer buffer completely before reading more HTTP data. No memmove
-    // compaction is performed: the buffer resets its start pointer once fully drained.
-    // This avoids expensive memmove calls on ESP32 and is acceptable because the ring
-    // buffer is the real data buffer that absorbs minor read/write timing differences.
-    while (this->transfer_buffer_.available() > 0) {
-        size_t written =
-            this->ring_buffer_->write(this->transfer_buffer_.get_buffer_start(),
-                                      this->transfer_buffer_.available(), this->write_timeout_ms_);
-        if (written > 0) {
-            this->transfer_buffer_.decrease_length(written);
-        } else {
-            // Ring buffer full, try again next call
-            return AudioReaderState::READING;
-        }
+    // Have the HTTP client read straight into the ring buffer's storage, so the body is
+    // never staged in a buffer of our own. Ask for at most one receive buffer's worth: the
+    // client keeps issuing socket reads until the request is filled, so a larger ask lets a
+    // single call block for several read timeouts, and the stop request can only be seen
+    // between calls. Less is offered when the free space runs up against the end of the
+    // storage; the next call picks up at the start.
+    uint8_t* dest = nullptr;
+    size_t space = 0;
+    this->ring_buffer_->write_acquire(&dest, &space, this->max_read_size_, this->write_timeout_ms_);
+    if (space == 0) {
+        // Ring buffer full, try again next call
+        return AudioReaderState::READING;
     }
 
-    // Ask for at most one receive buffer's worth. The HTTP client keeps issuing socket reads
-    // until the request is filled, so a larger ask lets a single call block for several read
-    // timeouts, and the stop request can only be seen between calls.
-    size_t space = std::min(this->transfer_buffer_.free(), this->max_read_size_);
-    int received = this->client_->read(this->transfer_buffer_.get_buffer_end(), space);
+    int received = this->client_->read(dest, space);
 
     if (received < 0) {
         MD_LOGE(TAG, "HTTP read error");
@@ -137,7 +111,7 @@ AudioReaderState AudioReader::run() {
     }
 
     if (received > 0) {
-        this->transfer_buffer_.increase_length(static_cast<size_t>(received));
+        this->ring_buffer_->write_commit(static_cast<size_t>(received));
         return AudioReaderState::READING;
     }
 

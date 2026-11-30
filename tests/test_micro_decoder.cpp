@@ -23,7 +23,7 @@
  * WAV is raw PCM pass-through, so a synthesized in-memory WAV whose payload
  * must come out of on_audio_write() bit-exact is the end-to-end reference:
  * any byte dropped, duplicated, or reordered anywhere in the pipeline
- * (HTTP client -> TransferBuffer -> RingBuffer -> AudioDecoder -> listener,
+ * (HTTP client -> RingBuffer -> AudioDecoder -> listener,
  * including backpressure retries) shows up as a mismatch. No fixture files
  * are needed; everything is generated in code.
  *
@@ -443,8 +443,7 @@ private:
 
         // Endless tail: keep streaming until the client disconnects or stop()
         while (endless && this->running_.load()) {
-            if (!this->send_all(conn, resp.infinite_pattern.data(),
-                                resp.infinite_pattern.size())) {
+            if (!this->send_all(conn, resp.infinite_pattern.data(), resp.infinite_pattern.size())) {
                 return;
             }
             if (resp.chunk_delay_ms > 0) {
@@ -673,116 +672,188 @@ static bool test_transfer_buffer() {
 }
 
 // ============================================================================
-// RingBuffer (host SPSC implementation)
+// RingBuffer
 // ============================================================================
 
-static bool test_ring_buffer_basic() {
+static bool test_ring_buffer_write_acquire() {
+    // Both sides of the zero-copy API on one thread: regions point into storage, never cross
+    // its end, and stay invisible to the consumer until committed; data comes back in order
+    // across the wrap; a wait with nothing to do sleeps for its timeout instead of spinning.
+    uint8_t pattern[64];
+    for (size_t i = 0; i < sizeof(pattern); i++) {
+        pattern[i] = static_cast<uint8_t>(i * 7 + 3);
+    }
     RingBuffer rb;
+
+    // Nothing allocated: every entry point reports empty rather than touching storage
+    uint8_t* dest = nullptr;
+    size_t space = 0;
+    rb.write_acquire(&dest, &space, 16, 0);
+    CHECK(dest == nullptr);
+    CHECK_EQ(space, 0u);
+    CHECK(!rb.allocated());
+    CHECK(!rb.reset());
+
     CHECK(rb.create(64));
+    CHECK(rb.allocated());
     CHECK_EQ(rb.available(), 0u);
 
-    // Empty acquire with zero timeout returns no data immediately
+    // Empty, with no wait: no data, at once
     const uint8_t* data = nullptr;
     size_t len = 0;
     rb.receive_acquire(&data, &len, 64, 0);
     CHECK(data == nullptr);
     CHECK_EQ(len, 0u);
 
-    // Simple write / acquire round trip
-    uint8_t pattern[48];
-    for (size_t i = 0; i < sizeof(pattern); i++) {
-        pattern[i] = static_cast<uint8_t>(i * 7 + 3);
-    }
-    CHECK_EQ(rb.write(pattern, 48, 100), 48u);
-    CHECK_EQ(rb.available(), 48u);
+    // max_len caps the region; an uncommitted region is not readable
+    rb.write_acquire(&dest, &space, 16, 0);
+    CHECK(dest != nullptr);
+    CHECK_EQ(space, 16u);
+    CHECK_EQ(rb.available(), 0u);
 
-    rb.receive_acquire(&data, &len, 64, 100);
-    CHECK(data != nullptr);
-    CHECK_EQ(len, 48u);
-    CHECK(std::memcmp(data, pattern, 48) == 0);
+    // Acquiring again without committing hands back the same region
+    uint8_t* again = nullptr;
+    rb.write_acquire(&again, &space, 64, 0);
+    CHECK(again == dest);
+    CHECK_EQ(space, 64u);
+    uint8_t* storage = dest;
+
+    // A partial commit publishes only what was written
+    std::memcpy(dest, pattern, 40);
+    rb.write_commit(40);
+    CHECK_EQ(rb.available(), 40u);
+    rb.write_commit(0);
+    CHECK_EQ(rb.available(), 40u);
+    // A commit with nothing acquired, or for more than was acquired, cannot overrun
+    rb.write_commit(8);
+    CHECK_EQ(rb.available(), 40u);
+
+    rb.receive_acquire(&data, &len, 64, 0);
+    CHECK(data == storage);
+    CHECK_EQ(len, 40u);
+    CHECK(std::memcmp(data, pattern, 40) == 0);
     rb.receive_release();
     CHECK_EQ(rb.available(), 0u);
 
-    // Oversized write is truncated to the free space
-    const uint8_t big[100] = {0};
-    CHECK_EQ(rb.write(big, 100, 100), 64u);
+    // Empty again, and the data bit is still up from the commit above, already used. A wait
+    // must drop that bit and sleep out its timeout, not return at once and spin.
+    uint64_t start = now_ms();
+    rb.receive_acquire(&data, &len, 64, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(data == nullptr);
+
+    // Write offset is 40 with the whole buffer free: the region stops at the end of the
+    // storage (24 bytes), and the rest of the free space follows from the start
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK(dest == storage + 40);
+    CHECK_EQ(space, 24u);
+    std::memcpy(dest, pattern, space);
+    rb.write_commit(space);
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK(dest == storage);
+    CHECK_EQ(space, 40u);
+    std::memcpy(dest, pattern + 24, space);
+    rb.write_commit(space);
     CHECK_EQ(rb.available(), 64u);
 
-    // Full buffer: zero-timeout write returns 0
-    CHECK_EQ(rb.write(pattern, 1, 0), 0u);
+    // Completely full: no region without a wait. The space bit is still up from the release
+    // above, so as on the consumer side the wait must sleep out its timeout.
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK(dest == nullptr);
+    start = now_ms();
+    rb.write_acquire(&dest, &space, 64, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(dest == nullptr);
+    CHECK_EQ(space, 0u);
 
-    // Drain, possibly in two acquires (data may wrap)
-    size_t drained = 0;
-    while (drained < 64) {
-        rb.receive_acquire(&data, &len, 64, 100);
-        CHECK(data != nullptr);
-        CHECK(len > 0);
-        drained += len;
-        rb.receive_release();
-    }
-    CHECK_EQ(drained, 64u);
+    // The consumer gets the two halves in order
+    rb.receive_acquire(&data, &len, 64, 0);
+    CHECK_EQ(len, 24u);
+    CHECK(std::memcmp(data, pattern, 24) == 0);
+    rb.receive_release();
+    rb.receive_acquire(&data, &len, 64, 0);
+    CHECK_EQ(len, 40u);
+    CHECK(std::memcmp(data, pattern + 24, 40) == 0);
 
-    // Wrap-around: write offset sits at 48, so 40 bytes wrap. The two
-    // acquires must reconstruct the pattern in order.
-    CHECK_EQ(rb.write(pattern, 40, 100), 40u);
-    size_t checked = 0;
-    while (checked < 40) {
-        rb.receive_acquire(&data, &len, 40 - checked, 100);
-        CHECK(data != nullptr);
-        CHECK(len > 0);
-        CHECK(std::memcmp(data, pattern + checked, len) == 0);
-        checked += len;
-        rb.receive_release();
-    }
-    CHECK_EQ(checked, 40u);
+    // reset() discards buffered data and the outstanding view, and rewinds to the start
+    CHECK(rb.reset());
+    CHECK_EQ(rb.available(), 0u);
+    rb.receive_release();
+    CHECK_EQ(rb.available(), 0u);
+    rb.write_acquire(&dest, &space, 64, 0);
+    CHECK(dest == storage);
+    CHECK_EQ(space, 64u);
+
+    // An acquire that hands out nothing also takes back the region before it: committing
+    // the earlier region's length then publishes nothing
+    rb.write_acquire(&dest, &space, 0, 0);
+    CHECK(dest == nullptr);
+    rb.write_commit(64);
+    CHECK_EQ(rb.available(), 0u);
+
+    // A zero-length commit leaves the region acquired, so a retry into it still publishes
+    rb.write_acquire(&dest, &space, 8, 0);
+    CHECK_EQ(space, 8u);
+    rb.write_commit(0);
+    rb.write_commit(8);
+    CHECK_EQ(rb.available(), 8u);
+
+    rb.release();
+    CHECK(!rb.allocated());
+    CHECK_EQ(rb.available(), 0u);
+    rb.write_acquire(&dest, &space, 1, 0);
+    CHECK(dest == nullptr);
     return true;
 }
 
-static bool test_ring_buffer_threaded() {
-    // Producer/consumer stress across a small buffer to force many wraps.
-    // Both sides generate the same LCG byte sequence; any dropped, duplicated,
-    // or reordered byte breaks the comparison.
+static bool test_ring_buffer_threaded_zero_copy() {
+    // Multi-byte producer and consumer threads with random region sizes, partial commits and
+    // an odd buffer size, so wraps land on every alignment. Any byte dropped, duplicated or
+    // reordered breaks the comparison, and under ThreadSanitizer it checks that the index
+    // orderings publish the data. Lost wake-ups are the ping-pong and one-byte tests' job.
     static constexpr size_t TOTAL = 256 * 1024;
-    static constexpr size_t RB_SIZE = 4096;
+    static constexpr size_t RB_SIZE = 1021;
 
     RingBuffer rb;
     CHECK(rb.create(RB_SIZE));
 
     std::atomic<bool> producer_failed{false};
     std::thread producer([&]() {
-        uint32_t lcg = 0xC0FFEE;
-        std::vector<uint8_t> chunk;
+        uint32_t lcg = 0xBADC0DE;
+        uint32_t chunk_rng = 7;
         size_t sent = 0;
-        uint32_t chunk_rng = 1;
         uint64_t deadline = now_ms() + 30000;
         while (sent < TOTAL && now_ms() < deadline) {
             chunk_rng = chunk_rng * 1103515245U + 12345U;
-            size_t want = 1 + (chunk_rng >> 16) % 1500;
-            want = std::min(want, TOTAL - sent);
-            chunk.clear();
-            for (size_t i = 0; i < want; i++) {
+            size_t want = std::min<size_t>(1 + (chunk_rng >> 16) % 700, TOTAL - sent);
+            uint8_t* dest = nullptr;
+            size_t space = 0;
+            rb.write_acquire(&dest, &space, want, 100);
+            if (dest == nullptr) {
+                continue;
+            }
+            // Commit less than was offered now and then, as a short socket read would
+            size_t fill = (chunk_rng & 1U) ? space : (space + 1) / 2;
+            for (size_t i = 0; i < fill; i++) {
                 lcg = lcg * 1103515245U + 12345U;
-                chunk.push_back(static_cast<uint8_t>(lcg >> 16));
+                dest[i] = static_cast<uint8_t>(lcg >> 16);
             }
-            size_t off = 0;
-            while (off < chunk.size() && now_ms() < deadline) {
-                off += rb.write(chunk.data() + off, chunk.size() - off, 100);
-            }
-            sent += chunk.size();
+            rb.write_commit(fill);
+            sent += fill;
         }
         if (sent != TOTAL) {
             producer_failed.store(true);
         }
     });
 
-    uint32_t lcg = 0xC0FFEE;
+    uint32_t lcg = 0xBADC0DE;
     size_t received = 0;
     bool mismatch = false;
     uint64_t deadline = now_ms() + 30000;
     while (received < TOTAL && now_ms() < deadline) {
         const uint8_t* data = nullptr;
         size_t len = 0;
-        rb.receive_acquire(&data, &len, 999, 100);
+        rb.receive_acquire(&data, &len, 333, 100);
         if (data == nullptr) {
             continue;
         }
@@ -805,6 +876,204 @@ static bool test_ring_buffer_threaded() {
     CHECK(!mismatch);
     CHECK_EQ(received, TOTAL);
     CHECK_EQ(rb.available(), 0u);
+    return true;
+}
+
+/// Puts one byte, retrying until there is space. Counts waits that ran most of their
+/// timeout, and gives up once any stall has been counted so a failing test cannot hang.
+/// @return true if the byte was put
+static bool rb_put_byte(RingBuffer& rb, uint8_t value, uint32_t timeout_ms,
+                        std::atomic<size_t>& stalls) {
+    while (stalls.load() == 0) {
+        uint8_t* dest = nullptr;
+        size_t space = 0;
+        uint64_t start = now_ms();
+        rb.write_acquire(&dest, &space, 1, timeout_ms);
+        if (now_ms() - start >= timeout_ms / 2) {
+            stalls.fetch_add(1);
+        }
+        if (dest != nullptr) {
+            *dest = value;
+            rb.write_commit(1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Takes one byte, retrying until there is data; stalls are handled as in rb_put_byte()
+/// @return true if a byte was taken into value
+static bool rb_get_byte(RingBuffer& rb, uint8_t& value, uint32_t timeout_ms,
+                        std::atomic<size_t>& stalls) {
+    while (stalls.load() == 0) {
+        const uint8_t* data = nullptr;
+        size_t len = 0;
+        uint64_t start = now_ms();
+        rb.receive_acquire(&data, &len, 1, timeout_ms);
+        if (now_ms() - start >= timeout_ms / 2) {
+            stalls.fetch_add(1);
+        }
+        if (data != nullptr) {
+            value = *data;
+            rb.receive_release();
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool test_ring_buffer_ping_pong() {
+    // Two one-byte rings passed back and forth, so on every round each thread goes to sleep
+    // waiting for data just as the other commits it. Only the consumer side sleeps here (a
+    // ring is always empty when it is written), but its tight lock-step is what catches a
+    // commit that sets the data bit before publishing the index: measured, about 6 runs in
+    // 10, against at most 2 in 10 for the one-byte stream. A lost wake-up loses no data but
+    // sits out the whole 2 s timeout, which counts as a stall.
+    static constexpr size_t ROUNDS = 20000;
+    static constexpr uint32_t TIMEOUT_MS = 2000;
+
+    RingBuffer ping;
+    RingBuffer pong;
+    CHECK(ping.create(1));
+    CHECK(pong.create(1));
+    std::atomic<size_t> stalls{0};
+
+    std::thread peer([&]() {
+        for (size_t i = 0; i < ROUNDS; i++) {
+            uint8_t value = 0;
+            if (!rb_get_byte(ping, value, TIMEOUT_MS, stalls) ||
+                !rb_put_byte(pong, static_cast<uint8_t>(value + 1), TIMEOUT_MS, stalls)) {
+                return;
+            }
+        }
+    });
+    bool ok = true;
+    size_t rounds = 0;
+    for (; rounds < ROUNDS; rounds++) {
+        uint8_t value = 0;
+        if (!rb_put_byte(ping, static_cast<uint8_t>(rounds), TIMEOUT_MS, stalls) ||
+            !rb_get_byte(pong, value, TIMEOUT_MS, stalls)) {
+            break;
+        }
+        ok = ok && (value == static_cast<uint8_t>(rounds + 1));
+    }
+    peer.join();
+
+    CHECK(ok);
+    CHECK_EQ(stalls.load(), 0u);
+    CHECK_EQ(rounds, ROUNDS);
+    return true;
+}
+
+static bool test_ring_buffer_one_byte_stream() {
+    // A one-byte ring between a producer and a consumer: after the first byte every put
+    // waits for space and every get waits for data, so both sleep paths race their
+    // publisher on every byte. A lost wake-up loses no data but sits out the whole 2 s
+    // timeout, which rb_put_byte() and rb_get_byte() count as a stall.
+    static constexpr size_t ROUNDS = 20000;
+    static constexpr uint32_t TIMEOUT_MS = 2000;
+
+    RingBuffer rb;
+    CHECK(rb.create(1));
+    std::atomic<size_t> stalls{0};
+
+    std::thread producer([&]() {
+        for (size_t i = 0; i < ROUNDS; i++) {
+            if (!rb_put_byte(rb, static_cast<uint8_t>(i), TIMEOUT_MS, stalls)) {
+                return;
+            }
+        }
+    });
+    bool ok = true;
+    size_t received = 0;
+    for (; received < ROUNDS; received++) {
+        uint8_t value = 0;
+        if (!rb_get_byte(rb, value, TIMEOUT_MS, stalls)) {
+            break;
+        }
+        ok = ok && (value == static_cast<uint8_t>(received));
+    }
+    producer.join();
+
+    CHECK(ok);
+    CHECK_EQ(stalls.load(), 0u);
+    CHECK_EQ(received, ROUNDS);
+    return true;
+}
+
+/// Fills an empty, rewound ring buffer in one region
+/// @return true if the whole storage was acquired and committed
+static bool fill_ring(RingBuffer& rb) {
+    uint8_t* dest = nullptr;
+    size_t space = 0;
+    rb.write_acquire(&dest, &space, SIZE_MAX, 0);
+    if (dest == nullptr) {
+        return false;
+    }
+    std::memset(dest, 0, space);
+    rb.write_commit(space);
+    return rb.available() == space;
+}
+
+static bool test_ring_buffer_wake_writer() {
+    // The consumer can cut the producer's wait for space short without freeing any,
+    // which is how it gets the producer's attention while the buffer is full.
+    RingBuffer rb;
+
+    CHECK(rb.create(64));
+    CHECK(fill_ring(rb));
+
+    // Requested before the producer waits: the next wait returns at once, empty-handed
+    rb.wake_writer();
+    uint8_t* dest = nullptr;
+    size_t space = 0;
+    uint64_t start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 5000);
+    CHECK(now_ms() - start < 1000);
+    CHECK(dest == nullptr);
+    CHECK_EQ(space, 0u);
+
+    // The request was used up: the following wait runs its full course
+    start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(dest == nullptr);
+
+    // Requested while the producer is already asleep
+    std::atomic<uint64_t> waited_ms{0};
+    std::atomic<bool> got_space{true};
+    std::thread producer([&]() {
+        uint8_t* d = nullptr;
+        size_t n = 0;
+        uint64_t t = now_ms();
+        rb.write_acquire(&d, &n, 16, 5000);
+        waited_ms.store(now_ms() - t);
+        got_space.store(d != nullptr);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    rb.wake_writer();
+    producer.join();
+    CHECK(waited_ms.load() < 2000);
+    CHECK(!got_space.load());
+
+    // The request that ended that wait was used up with it: the next wait runs its course
+    start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(dest == nullptr);
+
+    // Nothing was written or freed along the way
+    CHECK_EQ(rb.available(), 64u);
+
+    // reset() drops a pending request along with the data: after refilling, the wait
+    // runs its full course instead of being cut short by a request from before the reset
+    rb.wake_writer();
+    CHECK(rb.reset());
+    CHECK(fill_ring(rb));
+    start = now_ms();
+    rb.write_acquire(&dest, &space, 16, 60);
+    CHECK(now_ms() - start >= 50);
+    CHECK(dest == nullptr);
     return true;
 }
 
@@ -1125,8 +1394,99 @@ static bool check_play_url_stream(const char* content_type) {
 }
 
 static bool test_play_url_stream() {
-    return check_play_url_stream("audio/wav") &&
-           check_play_url_stream("audio/vnd.wave; codec=1");
+    return check_play_url_stream("audio/wav") && check_play_url_stream("audio/vnd.wave; codec=1");
+}
+
+static bool test_play_url_small_ring_buffer() {
+    // A ring buffer far smaller than the stream, with a slow listener, keeps the ring
+    // full and makes the reader's reads land on every wrap alignment: the HTTP client
+    // writes into short regions at the end of the storage, and the reader spends most of
+    // its time waiting for space. The payload must still arrive bit-exact.
+    DecoderConfig config;
+    config.ring_buffer_size = 1021;
+    config.http_rx_buffer_size = 300;
+    config.transfer_buffer_size = 512;
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 8192, &payload);
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = wav;
+    resp.chunk_size = 777;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    CaptureListener listener;
+    listener.max_consume = 333;
+    listener.consume_delay_ms = 1;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(src.state() == DecoderState::IDLE);
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), payload.size());
+    CHECK(pcm == payload);
+
+    src.stop();
+    server.stop();
+    return true;
+}
+
+static bool test_play_url_persistent_ring_buffer_reuse() {
+    // With persistent_ring_buffer the same storage carries every playback, and reset() is
+    // all that stands between the next stream and whatever the last one left behind. Stop a
+    // live stream while a slow listener has the ring full, then play a finite one: it must
+    // come out bit-exact, with nothing from the first stream in front of it.
+    DecoderConfig config;
+    config.persistent_ring_buffer = true;
+    config.ring_buffer_size = 4093;
+
+    TestHttpServer::Response live;
+    live.content_type = "audio/wav";
+    live.body = make_wav_header(2, 44100, 0x7FFFFFF0);  // claims a ~2 GiB payload
+    live.infinite_pattern = make_pcm(2, 512, 0xDEADBEEF);
+    live.chunk_delay_ms = 1;
+    TestHttpServer live_server;
+    CHECK(live_server.start(live));
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response finite;
+    finite.content_type = "audio/wav";
+    finite.body = make_wav(2, 44100, 8192, &payload);
+    finite.chunk_size = 777;
+    TestHttpServer finite_server;
+    CHECK(finite_server.start(finite));
+
+    CaptureListener listener;
+    listener.max_consume = 256;
+    listener.consume_delay_ms = 2;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(live_server.url("/live")));
+    CHECK(pump_until(src, [&]() { return listener.pcm_size() > 0; }));
+    // The listener drains far slower than the server sends, so by now the ring is full
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    src.stop();
+    src.loop();
+
+    listener.reset_capture();
+    listener.max_consume = SIZE_MAX;
+    listener.consume_delay_ms = 0;
+    CHECK(src.play_url(finite_server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), payload.size());
+    CHECK(pcm == payload);
+
+    src.stop();
+    live_server.stop();
+    finite_server.stop();
+    return true;
 }
 
 static bool test_play_url_extension_fallback() {
@@ -1306,8 +1666,11 @@ static const TestCase TESTS[] = {
     {"detect_url_extension", test_detect_url_extension},
     {"stream_info", test_stream_info},
     {"transfer_buffer", test_transfer_buffer},
-    {"ring_buffer_basic", test_ring_buffer_basic},
-    {"ring_buffer_threaded", test_ring_buffer_threaded},
+    {"ring_buffer_write_acquire", test_ring_buffer_write_acquire},
+    {"ring_buffer_threaded_zero_copy", test_ring_buffer_threaded_zero_copy},
+    {"ring_buffer_ping_pong", test_ring_buffer_ping_pong},
+    {"ring_buffer_one_byte_stream", test_ring_buffer_one_byte_stream},
+    {"ring_buffer_wake_writer", test_ring_buffer_wake_writer},
     {"event_flags", test_event_flags},
     {"play_buffer_validation", test_play_buffer_validation},
     {"play_buffer_passthrough", test_play_buffer_passthrough},
@@ -1317,6 +1680,8 @@ static const TestCase TESTS[] = {
     {"play_buffer_failure_and_reuse", test_play_buffer_failure_and_reuse},
     {"destructor_while_playing", test_destructor_while_playing},
     {"play_url_stream", test_play_url_stream},
+    {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
+    {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},

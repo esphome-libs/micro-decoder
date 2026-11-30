@@ -257,8 +257,10 @@ struct DecoderConfig {
     /// @brief Size of the ring buffer between reader and decoder threads (bytes)
     size_t ring_buffer_size{static_cast<size_t>(48) * 1024};  // NOLINT(readability-magic-numbers)
 
-    /// @brief Size of the HTTP read buffer (AudioReader) and output staging buffer
-    /// (AudioDecoder) in bytes. The decoder may reallocate its copy larger if needed.
+    /// @brief Size of the decoder's output staging buffer in bytes
+    /// The decoder may reallocate it larger if needed. Also caps how many encoded bytes the
+    /// decoder takes from the ring buffer at once. The reader keeps no staging buffer of its
+    /// own: it hands ring buffer storage straight to the HTTP client.
     size_t transfer_buffer_size{8192};  // NOLINT(readability-magic-numbers)
 
     /// @brief Timeout for one connect and header-fetch attempt, in milliseconds
@@ -279,12 +281,14 @@ struct DecoderConfig {
     /// @brief Maximum time to block in on_audio_write() per call (milliseconds)
     uint32_t audio_write_timeout_ms{25};  // NOLINT(readability-magic-numbers)
 
-    /// @brief Maximum time the reader blocks writing to the ring buffer per call (milliseconds)
+    /// @brief Maximum time the reader waits per call for free space in the ring buffer
+    /// (milliseconds). Also how long it backs off when the HTTP client has no data yet.
     uint32_t reader_write_timeout_ms{25};  // NOLINT(readability-magic-numbers)
 
-    /// @brief Size of the ESP-IDF HTTP client receive buffer in bytes (ESP-IDF only)
-    /// Also caps how much the reader requests from a single HTTP read, so it bounds how long
-    /// one read can block along with http_read_timeout_ms.
+    /// @brief Size of the ESP-IDF HTTP client receive buffer in bytes
+    /// Sets the buffer only on ESP-IDF. On every platform it also caps how much the reader
+    /// requests from a single HTTP read (512 bytes when zero), which on ESP-IDF bounds how
+    /// long one read can block along with http_read_timeout_ms.
     size_t http_rx_buffer_size{2048};
 
     /// @brief Keep the ring buffer allocated for the lifetime of the DecoderSource

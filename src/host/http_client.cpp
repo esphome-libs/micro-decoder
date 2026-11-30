@@ -210,8 +210,6 @@ public:
             return -1;
         }
 
-        this->maybe_compact();
-
         // Deliver already-buffered data
         size_t available = this->buf_write_ - this->buf_read_;
         if (available > 0) {
@@ -221,7 +219,14 @@ public:
             return static_cast<int>(to_copy);
         }
 
-        // Buffer empty. Drive curl to get more data
+        // Buffer empty: rewind it, which frees all of it for curl without moving anything.
+        // Curl only runs from here, so compacting while data was still unread would free
+        // space nothing could use yet, and with small reads it would copy the remainder
+        // over and over.
+        this->buf_read_ = 0;
+        this->buf_write_ = 0;
+
+        // Drive curl to get more data
         if (!this->transfer_done_) {
             if (this->paused_) {
                 curl_easy_pause(this->easy_, CURLPAUSE_CONT);
@@ -301,19 +306,6 @@ private:
                 this->headers_ready_ = true;
             }
         }
-    }
-
-    /// @brief Compacts the internal buffer by moving unconsumed data to the front
-    void maybe_compact() {
-        if (this->buf_read_ == 0) {
-            return;
-        }
-        size_t unread = this->buf_write_ - this->buf_read_;
-        if (unread > 0) {
-            std::memmove(this->buf_.data(), this->buf_.data() + this->buf_read_, unread);
-        }
-        this->buf_write_ = unread;
-        this->buf_read_ = 0;
     }
 
     // Struct fields

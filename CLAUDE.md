@@ -15,7 +15,7 @@ DecoderSource          -- public entry point (pImpl)
     └── DecoderListener::on_audio_write()  -- caller-supplied callback
 ```
 
-**Data flow (HTTP):** `HttpClient -> TransferBuffer -> RingBuffer -> AudioDecoder -> DecoderListener`
+**Data flow (HTTP):** `HttpClient -> RingBuffer -> AudioDecoder -> DecoderListener` (the reader hands ring buffer storage straight to the HTTP client; no staging buffer)
 
 **Data flow (buffer):** `const uint8_t* -> AudioDecoder -> DecoderListener`
 
@@ -34,15 +34,14 @@ src/
   decoder_source.cpp     - thread lifecycle and orchestration
   audio_decoder.{h,cpp}  - FLAC/MP3/Opus/Vorbis/WAV decode loop
   audio_reader.{h,cpp}   - HTTP → RingBuffer
-  ring_buffer.{h,cpp}    - owns storage; wraps SpscRingBuffer
-  md_transfer_buffer.{h,cpp} - flat staging buffer with start-pointer + length cursors
+  ring_buffer.{h,cpp}    - SPSC byte ring buffer; owns storage, zero-copy on both sides, no lock to move data
+  md_transfer_buffer.{h,cpp} - flat staging buffer with start-pointer + length cursors (decoder output)
   types.cpp              - AudioStreamInfo, detect_audio_file_type, audio_file_type_to_string
   platform/
     logging.h            - MD_LOG{E,W,I,D} → ESP_LOG* or fprintf
     memory.h             - platform_malloc/free + PlatformBuffer RAII
     thread.h             - PlatformThread (pthreads; ESP applies/restores esp_pthread cfg)
     event_flags.h        - EventFlags (ESP: xEventGroup / host: mutex+cv)
-    spsc_ring_buffer.h   - SpscRingBuffer (ESP: FreeRTOS BYTEBUF / host: mutex+cv)
     http_client.h        - HttpClient abstract interface
   esp/
     http_client.cpp      - esp_http_client implementation
