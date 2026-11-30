@@ -298,6 +298,9 @@ static bool pump_until(DecoderSource& src, const std::function<bool()>& pred,
 /// any HTTP-idle backoff, nothing is reading the socket: the reader is parked in its wait
 /// for ring buffer space, not polling the network. Use with a listener that consumes
 /// nothing, so the ring buffer never drains.
+///
+/// A failed playback also goes still, once the reader hangs up, so leaving PLAYING or
+/// losing the connection fails the wait rather than passing for backpressure.
 template <typename Server>
 static bool wait_for_backpressure(DecoderSource& src, const Server& server,
                                   uint32_t timeout_ms = 15000) {
@@ -307,6 +310,9 @@ static bool wait_for_backpressure(DecoderSource& src, const Server& server,
     uint64_t still_since = now_ms();
     while (now_ms() < deadline) {
         src.loop();
+        if (src.state() != DecoderState::PLAYING || server.client_disconnected()) {
+            return false;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         size_t sent = server.bytes_sent();
         if (sent != last) {
@@ -2303,7 +2309,9 @@ static bool test_play_url_pausing_server_with_unbounded_space_wait() {
     TestHttpServer::Response resp;
     resp.content_type = "audio/wav";
     resp.body = make_wav(2, 44100, 4096, &payload);
-    resp.chunk_size = 2048;
+    // Many short pauses: the bug needs only one idle read to strike, and missing every one
+    // of ~30 gaps would take the reader being descheduled for most of the stream
+    resp.chunk_size = 512;
     resp.chunk_delay_ms = 20;
     TestHttpServer server;
     CHECK(server.start(resp));
