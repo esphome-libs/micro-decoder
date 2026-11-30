@@ -37,7 +37,7 @@ inline void platform_set_log_level(int /*level*/) {}
 #else  // Host
 
 #include <atomic>
-#include <cstdio>
+#include <cstdio>  // IWYU pragma: keep  (fprintf used in MD_LOG* macro bodies)
 
 #define MD_LOG_ERROR 1
 #define MD_LOG_WARN 2
