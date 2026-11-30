@@ -1621,6 +1621,46 @@ static bool test_play_url_stop_mid_stream() {
     return true;
 }
 
+static bool test_play_url_stop_with_full_ring_buffer() {
+    // The reader waits up to reader_write_timeout_ms for ring buffer space, and a
+    // stopping decoder never frees any. stop() must cut that wait short rather than
+    // sit it out, even when the timeout is "forever" (regression: stop() hung).
+    DecoderConfig config;
+    config.ring_buffer_size = 4096;
+    config.reader_write_timeout_ms = UINT32_MAX;
+    // WAV takes more input only with a full 1024 bytes of output space free, so with a
+    // 1024-byte output buffer every input view fits and is consumed whole. Once the
+    // listener stalls, the decoder holds no input view, and so releases none when it
+    // stops: nothing but the explicit wake frees the reader.
+    config.transfer_buffer_size = 1024;
+
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav_header(2, 44100, 0x7FFFFFF0);  // claims a ~2 GiB payload
+    resp.infinite_pattern = make_pcm(2, 512);
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    // Accept nothing, so the decoder stalls and the reader fills the ring buffer
+    CaptureListener listener;
+    listener.max_consume = 0;
+    listener.consume_delay_ms = 5;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/live")));
+    CHECK(pump_until(src, [&]() { return listener.saw_state(DecoderState::PLAYING); }));
+    // Give the reader time to fill the ring buffer and start waiting for space
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    uint64_t start = now_ms();
+    src.stop();
+    CHECK(now_ms() - start < 2000);
+    CHECK(src.state() == DecoderState::IDLE);
+
+    server.stop();
+    return true;
+}
+
 static bool test_play_url_reader_stops_on_decoder_exit() {
     // Endless stream of undecodable bytes: the decoder thread gives up and
     // exits, and the reader must notice and stop downloading (regression:
@@ -1938,6 +1978,7 @@ static const TestCase TESTS[] = {
     {"play_url_extension_fallback", test_play_url_extension_fallback},
     {"play_url_error_states", test_play_url_error_states},
     {"play_url_stop_mid_stream", test_play_url_stop_mid_stream},
+    {"play_url_stop_with_full_ring_buffer", test_play_url_stop_with_full_ring_buffer},
     {"play_url_reader_stops_on_decoder_exit", test_play_url_reader_stops_on_decoder_exit},
     {"thread_token_detects_one_shot_threads", test_thread_token_detects_one_shot_threads},
     {"persistent_threads_reuse", test_persistent_threads_reuse},

@@ -42,26 +42,29 @@ static constexpr uint32_t FLAG_COMMAND_STOP = (1U << 3);
 static constexpr uint32_t FLAG_DECODER_STARTED = (1U << 4);
 static constexpr uint32_t FLAG_DECODER_FINISHED = (1U << 5);
 static constexpr uint32_t FLAG_DECODER_FAILED = (1U << 6);
-// Set when the decoder thread finishes a playback for any reason. Unlike
-// FLAG_DECODER_FAILED (consumed by pump_events on the user's thread), this flag
-// stays set until the next play_*()/stop(), so the reader cannot miss it. stop()
-// also waits on it, so it doubles as the decoder's end-of-playback handshake.
-static constexpr uint32_t FLAG_DECODER_EXITED = (1U << 7);
+// Set when the decoder thread is done with a playback for any reason: nothing will
+// drain the ring buffer any more, so the reader should hang up. Unlike
+// FLAG_DECODER_FAILED (consumed by pump_events on the user's thread), this flag stays
+// set until the next play_*()/stop(), so the reader cannot miss it.
+static constexpr uint32_t FLAG_DECODER_DONE = (1U << 7);
+// Set after FLAG_DECODER_DONE, once the decoder thread has stopped touching the ring
+// buffer altogether. stop() waits on it as the decoder's end-of-playback handshake.
+static constexpr uint32_t FLAG_DECODER_EXITED = (1U << 8);
 // Reader-side counterpart of FLAG_DECODER_EXITED, waited on by stop()
-static constexpr uint32_t FLAG_READER_EXITED = (1U << 8);
+static constexpr uint32_t FLAG_READER_EXITED = (1U << 9);
 // Hand a playback to a worker thread. Each worker clears its own start bit before
 // running so a persistent worker cannot pick the same playback up twice.
-static constexpr uint32_t FLAG_READER_START = (1U << 9);
-static constexpr uint32_t FLAG_DECODER_START = (1U << 10);
+static constexpr uint32_t FLAG_READER_START = (1U << 10);
+static constexpr uint32_t FLAG_DECODER_START = (1U << 11);
 // Tells the worker threads to exit. Set only by the destructor, once no playback is
 // active, and never cleared: it is the one flag that outlives a playback.
-static constexpr uint32_t FLAG_SHUTDOWN = (1U << 11);
+static constexpr uint32_t FLAG_SHUTDOWN = (1U << 12);
 
 // Every per-playback flag. Cleared between playbacks; FLAG_SHUTDOWN is deliberately absent.
 static constexpr uint32_t ALL_FLAGS =
     FLAG_READER_READY | FLAG_READER_FINISHED | FLAG_READER_ERROR | FLAG_COMMAND_STOP |
-    FLAG_DECODER_STARTED | FLAG_DECODER_FINISHED | FLAG_DECODER_FAILED | FLAG_DECODER_EXITED |
-    FLAG_READER_EXITED | FLAG_READER_START | FLAG_DECODER_START;
+    FLAG_DECODER_STARTED | FLAG_DECODER_FINISHED | FLAG_DECODER_FAILED | FLAG_DECODER_DONE |
+    FLAG_DECODER_EXITED | FLAG_READER_EXITED | FLAG_READER_START | FLAG_DECODER_START;
 
 // Waits with no timeout. The event flags treat this value as "forever" on every platform.
 static constexpr uint32_t WAIT_FOREVER_MS = UINT32_MAX;
@@ -214,6 +217,17 @@ struct DecoderSource::Impl {
     // Worker thread lifecycle
     // ========================================
 
+    /// @brief Asks both workers to abandon the active playback
+    /// The reader may be waiting for ring buffer space that nothing will free: the decoder
+    /// stops draining, or never started. So besides the stop flag, cut that wait short.
+    /// @note Caller's thread only. It is the only thread that creates, resets, or releases
+    /// the ring buffer, so the wake cannot overlap any of those; with nothing allocated it
+    /// does nothing.
+    void request_stop() {
+        this->event_flags.set(FLAG_COMMAND_STOP);
+        this->ring_buffer.wake_writer();
+    }
+
     /// @brief Makes sure a reader thread exists and hands it the playback in this->url
     /// @return false if no thread is alive and one could not be created
     bool launch_reader() {
@@ -318,7 +332,7 @@ struct DecoderSource::Impl {
     /// @return true once a stop has been requested
     static bool reader_cancelled(void* arg) {
         auto* impl = static_cast<Impl*>(arg);
-        return (impl->event_flags.get() & (FLAG_COMMAND_STOP | FLAG_DECODER_EXITED)) != 0;
+        return (impl->event_flags.get() & (FLAG_COMMAND_STOP | FLAG_DECODER_DONE)) != 0;
     }
 
     /// @brief Reader thread entry point that streams from the URL in this->url
@@ -344,7 +358,7 @@ struct DecoderSource::Impl {
             // Stop when commanded, or when the decoder thread has exited (e.g. after a
             // decode failure): nothing drains the ring buffer once the decoder is gone,
             // so continuing would download the rest of the stream for nothing.
-            if (this->event_flags.get() & (FLAG_COMMAND_STOP | FLAG_DECODER_EXITED)) {
+            if (this->event_flags.get() & (FLAG_COMMAND_STOP | FLAG_DECODER_DONE)) {
                 break;
             }
 
@@ -363,7 +377,7 @@ struct DecoderSource::Impl {
             if (rs == AudioReaderState::IDLE) {
                 // No data available from HTTP; yield to avoid a tight spin.
                 // Wakes immediately on a stop command or decoder exit.
-                this->event_flags.wait(FLAG_COMMAND_STOP | FLAG_DECODER_EXITED, false, false,
+                this->event_flags.wait(FLAG_COMMAND_STOP | FLAG_DECODER_DONE, false, false,
                                        this->config.reader_write_timeout_ms);
             }
         }
@@ -397,8 +411,15 @@ struct DecoderSource::Impl {
                 this->run_decoder_buffer(this->buffer_data, this->buffer_length,
                                          this->detected_file_type.load(std::memory_order_acquire));
             }
-            // Tells the reader the decoder is gone, whatever the exit reason, and stop()
-            // that the playback is over
+            // Tell the reader the decoder is gone, whatever the exit reason, then cut short
+            // any wait it is in for ring buffer space, which nothing will free now. The
+            // flag is posted before the wake so the reader sees it once its wait returns.
+            this->event_flags.set(FLAG_DECODER_DONE);
+            if (this->source_is_url_) {
+                this->ring_buffer.wake_writer();
+            }
+            // Only now tell stop() the playback is over: it may release or reset the ring
+            // buffer as soon as it sees this, and wake_writer() must not overlap either
             this->event_flags.set(FLAG_DECODER_EXITED);
         } while (this->config.persistent_threads);
     }
@@ -583,7 +604,7 @@ bool DecoderSource::play_url(const std::string& url) {
     if (!this->impl_->launch_decoder()) {
         MD_LOGE(TAG, "Failed to start the decoder thread");
         // Unwind the reader that is already running this playback
-        this->impl_->event_flags.set(FLAG_COMMAND_STOP);
+        this->impl_->request_stop();
         this->impl_->wait_reader_finished();
         this->impl_->event_flags.clear(ALL_FLAGS);
         this->impl_->release_ring_buffer();
@@ -650,7 +671,7 @@ void DecoderSource::stop() {
     DecoderState current = this->impl_->decoder_state.load(std::memory_order_acquire);
 
     // Signal all threads to stop
-    this->impl_->event_flags.set(FLAG_COMMAND_STOP);
+    this->impl_->request_stop();
 
     this->impl_->wait_reader_finished();
     this->impl_->wait_decoder_finished();

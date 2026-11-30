@@ -104,6 +104,7 @@ set(DECODER_TESTS
     play_url_extension_fallback
     play_url_error_states
     play_url_stop_mid_stream
+    play_url_stop_with_full_ring_buffer
     play_url_reader_stops_on_decoder_exit
     thread_token_detects_one_shot_threads
     persistent_threads_reuse
