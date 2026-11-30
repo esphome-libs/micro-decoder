@@ -318,7 +318,8 @@ struct DecoderConfig {
     uint32_t audio_write_timeout_ms{25};  // NOLINT(readability-magic-numbers)
 
     /// @brief Maximum time the reader waits per call for free space in the ring buffer
-    /// (milliseconds). Also how long it backs off when the HTTP client has no data yet.
+    /// (milliseconds); UINT32_MAX waits until space frees up or playback stops. Also how
+    /// long it backs off when the HTTP client has no data yet, capped at 100 ms.
     uint32_t reader_write_timeout_ms{25};  // NOLINT(readability-magic-numbers)
 
     /// @brief Size of the ESP-IDF HTTP client receive buffer in bytes
