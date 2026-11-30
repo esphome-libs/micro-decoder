@@ -15,6 +15,7 @@
 #include "ring_buffer.h"
 
 #include <algorithm>
+#include <cstdint>
 
 namespace micro_decoder {
 
@@ -62,7 +63,8 @@ static constexpr uint32_t FLAG_WAKE = (1U << 2);
 
 bool RingBuffer::create(size_t size) {
     this->release();
-    if (size == 0) {
+    // The indices run over twice the storage size, so that doubled size must not overflow
+    if (size == 0 || size > SIZE_MAX / 2) {
         return false;
     }
     if (!this->flags_created_) {
@@ -143,10 +145,11 @@ void RingBuffer::write_commit(size_t len) {
     // Never publish more than was handed out: an over-commit would push the index past
     // bytes the consumer still owns
     len = std::min(len, this->write_acquired_len_);
-    this->write_acquired_len_ = 0;
     if (len == 0) {
+        // Nothing to publish; the region stays acquired, so a retry can still commit into it
         return;
     }
+    this->write_acquired_len_ = 0;
     size_t write_index = this->write_.load(std::memory_order_relaxed);
     this->write_.store(this->advance(write_index, len), std::memory_order_release);
     this->flags_.set(FLAG_DATA);

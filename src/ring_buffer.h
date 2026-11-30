@@ -65,7 +65,7 @@ public:
     /// @brief Allocates storage and readies the ring buffer for use
     /// @note No reader or writer may be active. Safe to call again to replace the storage.
     /// @param size Number of bytes to allocate for the ring buffer
-    /// @return true on success, false if allocation fails
+    /// @return true on success; false if size is zero or over SIZE_MAX / 2, or allocation fails
     bool create(size_t size);
 
     /// @brief Frees the storage
@@ -104,7 +104,8 @@ public:
 
     /// @brief Publishes bytes written into the region from the last write_acquire()
     /// @note Producer thread only.
-    /// @param len Number of bytes written. Clamped to the acquired length; zero is a no-op.
+    /// @param len Number of bytes written. Clamped to the acquired length. A nonzero commit ends
+    /// the acquisition; zero is a no-op that leaves the region acquired.
     void write_commit(size_t len);
 
     /// @brief Makes the producer's wait for space end early

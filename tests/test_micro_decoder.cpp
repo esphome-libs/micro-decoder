@@ -791,6 +791,13 @@ static bool test_ring_buffer_write_acquire() {
     rb.write_commit(64);
     CHECK_EQ(rb.available(), 0u);
 
+    // A zero-length commit leaves the region acquired, so a retry into it still publishes
+    rb.write_acquire(&dest, &space, 8, 0);
+    CHECK_EQ(space, 8u);
+    rb.write_commit(0);
+    rb.write_commit(8);
+    CHECK_EQ(rb.available(), 8u);
+
     rb.release();
     CHECK(!rb.allocated());
     CHECK_EQ(rb.available(), 0u);
