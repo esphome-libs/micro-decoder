@@ -85,6 +85,7 @@ extern "C" size_t __sanitizer_get_current_allocated_bytes();
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -3191,14 +3192,24 @@ static bool test_prepare_then_stop() {
 
 static bool test_reader_views_request_text() {
     // The reader views the user agent and CA certificate it is given instead of copying
-    // them, so building one allocates nothing, however long the text. A PEM bundle can run to
-    // several KB, which a copy would hold twice on a device. Nothing here opens a
-    // connection, so the CA text need not be a real certificate.
+    // them, so a reader holds nothing on the heap, however long the text. A PEM bundle can
+    // run to several KB, which a copy would hold twice on a device. The sanitizer counts
+    // live bytes, so this shows nothing is kept, not that nothing was briefly allocated.
+    // Nothing here opens a connection, so the CA text need not be a real certificate.
     const std::string user_agent(512, 'u');
     const std::string ca_certificate(8192, 'c');
     // A view of a temporary would dangle as soon as the constructor returned
-    static_assert(!std::is_constructible<CStringView, std::string&&>::value,
+    static_assert(!std::is_constructible<CStringView, std::string&&>::value &&
+                      !std::is_constructible<CStringView, const std::string&&>::value,
                   "CStringView must refuse a temporary std::string");
+    // None of these promise a NUL at the end, or text that stays unchanged
+    static_assert(!std::is_constructible<CStringView, const char*>::value &&
+                      !std::is_constructible<CStringView, std::string_view>::value &&
+                      !std::is_constructible<CStringView, std::nullptr_t>::value &&
+                      !std::is_constructible<CStringView, char(&)[4]>::value,
+                  "CStringView must refuse text without a NUL-termination guarantee");
+    static_assert(CStringView("abc").size() == 3 && CStringView("ab\0cd").size() == 2,
+                  "CStringView measures a literal up to its first NUL");
     static_assert(std::is_constructible<CStringView, const std::string&>::value &&
                       std::is_constructible<CStringView, const char(&)[4]>::value,
                   "CStringView must accept a std::string the caller keeps and a literal");
