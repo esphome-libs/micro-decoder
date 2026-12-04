@@ -47,6 +47,7 @@ static constexpr const char* THREAD_TAG = "micro_decoder.thread";
 /// @note Every field except name is ignored on host, where the OS defaults are used.
 struct ThreadConfig {
     /// @brief Thread name, used for FreeRTOS task naming (ESP-IDF only)
+    /// On host the thread names itself with set_current_thread_name() instead.
     const char* name{nullptr};
 
     /// @brief Stack size in bytes (ESP-IDF only)
@@ -234,5 +235,26 @@ private:
 #endif
     bool started_{false};
 };
+
+// ============================================================================
+// Thread naming
+// ============================================================================
+
+/// @brief Names the calling thread, for debuggers and the OS's thread listings
+/// A no-op on ESP-IDF, where PlatformThread::start() already names the FreeRTOS task. On
+/// host it is called from the thread itself, the only way macOS allows. Keep names to 15
+/// characters: Linux rejects longer ones and leaves the thread unnamed.
+/// @param name Thread name
+inline void set_current_thread_name(const char* name) {
+#if defined(ESP_PLATFORM)
+    (void)name;
+#elif defined(__APPLE__)
+    pthread_setname_np(name);
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), name);
+#else
+    (void)name;
+#endif
+}
 
 }  // namespace micro_decoder

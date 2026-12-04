@@ -337,7 +337,7 @@ struct DecoderConfig {
     /// logged and play_url() falls back to allocating on demand, carrying the same
     /// fragmentation risk as the false case for that playback. A reused buffer is emptied
     /// before each playback either way. Buffer-sourced playback never allocates a ring
-    /// buffer.
+    /// buffer. DecoderSource::prepare() also retries a failed construction-time allocation.
     bool persistent_ring_buffer{false};
 
     /// @brief Keep the reader and decoder threads alive between playbacks
@@ -349,7 +349,8 @@ struct DecoderConfig {
     /// transient allocation in a play/stop cycle, in exchange for holding both stacks for
     /// the object's lifetime. Playback behaviour is otherwise identical: codec state is
     /// still built fresh for every playback, and stop() still blocks until both threads
-    /// have finished with the current one.
+    /// have finished with the current one. Call DecoderSource::prepare() to create both
+    /// threads up front rather than at the first playback.
     bool persistent_threads{false};
 
     // ========================================

@@ -19,7 +19,7 @@ DecoderSource          -- public entry point (pImpl)
 
 **Data flow (buffer):** `const uint8_t* -> AudioDecoder -> DecoderListener`
 
-By default threads are short-lived: spawned by `play_url()` / `play_buffer()`, joined by `stop()` or the destructor. With `DecoderConfig::persistent_threads` they are created on first use and park between playbacks on a start flag; `stop()` then waits on per-thread "exited" flags instead of joining, and only the destructor joins. `EventFlags` coordinate the reader and decoder threads.
+By default threads are short-lived: spawned by `play_url()` / `play_buffer()`, joined by `stop()` or the destructor. With `DecoderConfig::persistent_threads` they are created on first use, or up front by `prepare()`, and park between playbacks on a start flag; `stop()` then waits on per-thread "exited" flags instead of joining, and only the destructor joins. `EventFlags` coordinate the reader and decoder threads.
 
 **Callback threading:** `on_stream_info()` and `on_audio_write()` fire on the decoder thread. `on_state_change()` fires exclusively on the caller's thread via `loop()`. Worker threads set event flags; `loop()` reads them and dispatches state callbacks. State changes from `stop()` and error paths are deferred to the next `loop()` call.
 
