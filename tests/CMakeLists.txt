@@ -123,6 +123,12 @@ set(DECODER_TESTS
     persistent_threads_stop_and_destroy
     persistent_threads_reader_recovers_after_failure
     persistent_threads_reader_reuses_connection
+    prepare_allocates_only_what_config_keeps
+    prepare_reuses_threads_and_ring_buffer
+    prepare_twice_and_after_play
+    prepare_during_url_playback
+    prepare_then_destroy
+    prepare_then_stop
 )
 
 foreach(test_name IN LISTS DECODER_TESTS)
@@ -131,3 +137,7 @@ foreach(test_name IN LISTS DECODER_TESTS)
     # regression that hangs a thread join can never wedge CI.
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
 endforeach()
+
+# Fails if a test in the binary's table is missing from DECODER_TESTS (or the other way
+# round), since CI runs only what is registered here
+add_test(NAME tests_registered COMMAND test_micro_decoder --check-registered ${DECODER_TESTS})

@@ -158,14 +158,7 @@ Threads follow the same pattern. By default each `play_*()` call creates the thr
 config.persistent_threads = true;
 ```
 
-Kept resources still land wherever the heap has room when they are first allocated. To choose when that is, call `prepare()` once the `DecoderSource` exists, for example at boot before the rest of the firmware allocates around it. With `persistent_threads` it creates both threads, parked until the first playback; with `persistent_ring_buffer` it allocates the ring buffer if construction could not. It is optional: without it, playback allocates on first use as before. It only allocates what is not already held, so calling it twice or after a playback does nothing more, and with neither option set it does nothing and returns `true`. On failure it logs, returns `false` and leaves the object usable; the next `play_*()` call tries again for whatever it needs. Both threads are created even if only `play_buffer()` will be used, which never needs the reader. The reader's HTTP client and receive buffer are still created by the first `play_url()`, and TLS session memory is allocated per connection:
-
-```cpp
-DecoderSource decoder(config);
-if (!decoder.prepare()) {
-    // Logged already; playback will retry the allocation
-}
-```
+To allocate kept resources before the first playback, for example at boot, see [Allocating Kept Resources Up Front](#allocating-kept-resources-up-front).
 
 On ESP-IDF, you can also configure task priorities and stack sizes:
 
@@ -188,6 +181,16 @@ decoder.set_listener(&sink);    // Must outlive the decoder
 ```
 
 `DecoderSource` is non-copyable and non-movable. The listener must remain valid until `stop()` returns or the decoder is destroyed.
+
+### Allocating Kept Resources Up Front
+
+With `persistent_threads` or `persistent_ring_buffer` set (see Step 2), the kept threads and ring buffer land wherever the heap has room when they are first allocated. To choose when that is, call `prepare()` once the `DecoderSource` is constructed, for example at boot before the rest of the firmware allocates around it. With `persistent_threads` it creates both threads, parked until the first playback; with `persistent_ring_buffer` it allocates the ring buffer if construction could not. It is optional: without it, playback allocates on first use as before. It only allocates what is not already held, so calling it twice or after a playback does nothing more, and with neither option set it does nothing and returns `true`. On failure it logs, returns `false` and leaves the object usable; the next `play_*()` call tries again for whatever it needs. The exception is a `DecoderSource` whose constructor could not allocate its event flags: it can never play, so `prepare()` returns `false` without allocating anything, and every `play_*()` call fails too. Both threads are created even if only `play_buffer()` will be used, which never needs the reader. The reader's HTTP client and receive buffer are still created by the first `play_url()`, and TLS session memory is allocated per connection:
+
+```cpp
+if (!decoder.prepare()) {
+    // Logged already; playback will retry the allocation
+}
+```
 
 ## Step 4: Play a URL or Buffer
 

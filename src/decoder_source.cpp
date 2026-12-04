@@ -164,6 +164,15 @@ struct DecoderSource::Impl {
     /// created here waits for a start bit that only play_*() sets.
     /// @return true if everything the config keeps is now held
     bool prepare() {
+        if (!this->config.persistent_ring_buffer && !this->config.persistent_threads) {
+            return true;
+        }
+        // Without event flags nothing can ever play, and a worker could never be handed a
+        // playback or told to exit, so there is nothing worth allocating
+        if (!this->initialized_) {
+            MD_LOGE(TAG, "Not initialized (event flags allocation failed)");
+            return false;
+        }
         bool ok = true;
         if (this->config.persistent_ring_buffer && !this->ring_buffer.allocated()) {
             if (!this->ring_buffer.create(this->config.ring_buffer_size)) {
@@ -172,11 +181,6 @@ struct DecoderSource::Impl {
             }
         }
         if (this->config.persistent_threads) {
-            // A worker without event flags could never be handed a playback or told to exit
-            if (!this->initialized_) {
-                MD_LOGE(TAG, "Not initialized (event flags allocation failed)");
-                return false;
-            }
             // Each is attempted even if the other fails; play_*() creates whatever is missing
             if (!this->ensure_reader_thread()) {
                 MD_LOGW(TAG, "Failed to create the reader thread; will retry on playback");

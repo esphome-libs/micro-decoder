@@ -242,8 +242,8 @@ private:
 
 /// @brief Names the calling thread, for debuggers and the OS's thread listings
 /// A no-op on ESP-IDF, where PlatformThread::start() already names the FreeRTOS task. On
-/// host it is called from the thread itself, the only way macOS allows; names longer than
-/// 15 characters are truncated on Linux.
+/// host it is called from the thread itself, the only way macOS allows. Keep names to 15
+/// characters: Linux rejects longer ones and leaves the thread unnamed.
 /// @param name Thread name
 inline void set_current_thread_name(const char* name) {
 #if defined(ESP_PLATFORM)

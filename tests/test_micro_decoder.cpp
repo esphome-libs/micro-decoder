@@ -33,6 +33,7 @@
  * download after the decoder thread exited).
  *
  * Usage: test_micro_decoder [test_name]
+ *        test_micro_decoder --check-registered <ctest names...>
  */
 
 #include "micro_decoder/decoder_source.h"
@@ -43,6 +44,7 @@
 #include "md_transfer_buffer.h"
 #include "platform/event_flags.h"
 #include "ring_buffer.h"
+
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <netinet/in.h>
@@ -188,13 +190,13 @@ static std::vector<uint8_t> make_wav(uint8_t channels, uint32_t sample_rate, siz
 static std::vector<uint8_t> make_ogg_page(const std::vector<uint8_t>& first_packet) {
     std::vector<uint8_t> page;
     page.insert(page.end(), {'O', 'g', 'g', 'S'});
-    page.push_back(0);                                          // stream structure version
-    page.push_back(0x02);                                       // header type: beginning of stream
-    page.insert(page.end(), 8, 0);                              // granule position
-    push_u32le(page, 0x1D0DECAF);                               // serial number
-    push_u32le(page, 0);                                        // page sequence number
-    push_u32le(page, 0);                                        // CRC (not validated by detection)
-    page.push_back(1);                                          // segment count
+    page.push_back(0);              // stream structure version
+    page.push_back(0x02);           // header type: beginning of stream
+    page.insert(page.end(), 8, 0);  // granule position
+    push_u32le(page, 0x1D0DECAF);   // serial number
+    push_u32le(page, 0);            // page sequence number
+    push_u32le(page, 0);            // CRC (not validated by detection)
+    page.push_back(1);              // segment count
     page.push_back(static_cast<uint8_t>(first_packet.size()));  // lacing value
     page.insert(page.end(), first_packet.begin(), first_packet.end());
     return page;
@@ -805,8 +807,8 @@ static bool test_detect_content_short_buffers() {
     }
     CHECK(detect_prefix(opus, 26) == AudioFileType::NONE);
     CHECK(detect_prefix(opus, 27) == AudioFileType::NONE);
-    CHECK(detect_prefix(opus, 28 + 4) == AudioFileType::NONE);  // "Opus" only
-    CHECK(detect_prefix(opus, 28 + 8) == AudioFileType::OPUS);  // full magic
+    CHECK(detect_prefix(opus, 28 + 4) == AudioFileType::NONE);   // "Opus" only
+    CHECK(detect_prefix(opus, 28 + 8) == AudioFileType::OPUS);   // full magic
 
     // Header claiming a 200-entry segment table but truncated inside it
     std::vector<uint8_t> truncated(opus.begin(), opus.begin() + 27);
@@ -1465,7 +1467,8 @@ static bool test_play_buffer_passthrough() {
         size_t frames;
     };
     const Case cases[] = {
-        {2, 44100, 4096}, {1, 22050, 3333},  // odd frame count, mono
+        {2, 44100, 4096},
+        {1, 22050, 3333},  // odd frame count, mono
     };
 
     for (const Case& c : cases) {
@@ -2805,18 +2808,25 @@ static bool count_worker_threads(size_t& readers, size_t& decoders) {
 
 /// @brief Waits for exactly this many reader and decoder threads to be running
 /// A new thread names itself once it runs, and a joined one can take a moment to leave the
-/// OS's list, so this polls briefly.
-/// @return true if the counts matched, or if thread names cannot be read here
+/// OS's list, so this polls briefly. A match must then hold for a short settle window, so
+/// that a thread started by mistake cannot slip past before it has named itself.
+/// @return true if the counts matched and held, or if thread names cannot be read here
 static bool wait_worker_threads(size_t readers, size_t decoders) {
+    static constexpr uint64_t SETTLE_MS = 100;
     size_t r = 0;
     size_t d = 0;
     uint64_t deadline = now_ms() + 2000;
+    uint64_t matched_since = 0;
     do {
         // cppcheck-suppress knownConditionTrueFalse  // false only off macOS and Linux
         if (!count_worker_threads(r, d)) {
             return true;
         }
-        if (r == readers && d == decoders) {
+        if (r != readers || d != decoders) {
+            matched_since = 0;
+        } else if (matched_since == 0) {
+            matched_since = now_ms();
+        } else if (now_ms() - matched_since >= SETTLE_MS) {
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -2976,6 +2986,8 @@ static bool test_prepare_twice_and_after_play() {
 
     std::vector<uint8_t> payload_buf;
     std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload_buf, 0xF0F0F0F0);
+    std::vector<uint8_t> long_payload;
+    std::vector<uint8_t> long_wav = make_wav(2, 44100, 16384, &long_payload, 0x3C3C3C3C);
 
     {
         // Twice before any playback
@@ -3010,15 +3022,20 @@ static bool test_prepare_twice_and_after_play() {
         CHECK(pump_to_completion(src, listener));
         CHECK(wait_worker_threads(0, 1));
 
+        // A long, throttled playback, so prepare() is certain to land in the middle of it
         listener.reset_capture();
-        listener.max_consume = 256;  // keep this playback going while prepare() runs
+        listener.max_consume = 256;
         listener.consume_delay_ms = 1;
-        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(src.play_buffer(long_wav.data(), long_wav.size(), AudioFileType::WAV));
+        CHECK(pump_until(src, [&]() {
+            return listener.saw_state(DecoderState::PLAYING) && listener.pcm_size() > 0;
+        }));
+        CHECK(listener.pcm_size() < long_payload.size());
         CHECK(src.prepare());
         CHECK(wait_worker_threads(1, 1));
         CHECK(pump_to_completion(src, listener));
         CHECK(!listener.saw_state(DecoderState::FAILED));
-        CHECK(listener.pcm() == payload_buf);
+        CHECK(listener.pcm() == long_payload);
 
         listener.reset_capture();
         listener.max_consume = SIZE_MAX;
@@ -3031,6 +3048,50 @@ static bool test_prepare_twice_and_after_play() {
         CHECK_EQ(listener.distinct_decoder_threads(), 1u);
     }
     CHECK(wait_worker_threads(0, 0));
+
+    server.stop();
+    return true;
+}
+
+static bool test_prepare_during_url_playback() {
+    // prepare() mid-stream must leave the held ring buffer alone: it never resets or
+    // frees, so a URL playback with unread data in a persistent ring buffer has to come
+    // out bit-exact. The listener is throttled so the ring buffer is backed up with data
+    // when prepare() runs, and the playback is checked to be unfinished at that point.
+    DecoderConfig config;
+    config.persistent_threads = true;
+    config.persistent_ring_buffer = true;
+    config.ring_buffer_size = 16 * 1024;
+
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 32768, &payload, 0x7E7E7E7E);
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    ThreadIdListener listener;
+    listener.max_consume = 256;
+    listener.consume_delay_ms = 1;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+
+    for (int round = 0; round < 2; ++round) {
+        // The first round's prepare() finds both threads already created by play_url()
+        listener.reset_capture();
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_until(src, [&]() {
+            return listener.saw_state(DecoderState::PLAYING) && listener.pcm_size() > 0;
+        }));
+        CHECK(listener.pcm_size() < payload.size());
+        CHECK(src.prepare());
+        CHECK(src.prepare());
+        CHECK(pump_to_completion(src, listener));
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(listener.pcm() == payload);
+        CHECK(wait_worker_threads(1, 1));
+    }
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
 
     server.stop();
     return true;
@@ -3162,11 +3223,34 @@ static const TestCase TESTS[] = {
     {"prepare_allocates_only_what_config_keeps", test_prepare_allocates_only_what_config_keeps},
     {"prepare_reuses_threads_and_ring_buffer", test_prepare_reuses_threads_and_ring_buffer},
     {"prepare_twice_and_after_play", test_prepare_twice_and_after_play},
+    {"prepare_during_url_playback", test_prepare_during_url_playback},
     {"prepare_then_destroy", test_prepare_then_destroy},
     {"prepare_then_stop", test_prepare_then_stop},
 };
 
+/// @brief Compares the TESTS table with the names CMake registers with ctest
+/// @return Process exit code: 0 if both list exactly the same tests
+static int check_registered(int count, char* names[]) {
+    std::set<std::string> registered(names, names + count);
+    int problems = 0;
+    for (const TestCase& t : TESTS) {
+        if (registered.erase(t.name) == 0) {
+            std::printf("%s is not in DECODER_TESTS in tests/CMakeLists.txt\n", t.name);
+            ++problems;
+        }
+    }
+    for (const std::string& name : registered) {
+        std::printf("%s is registered with ctest but not in the TESTS table\n", name.c_str());
+        ++problems;
+    }
+    return problems == 0 ? 0 : 1;
+}
+
 int main(int argc, char* argv[]) {
+    if (argc > 1 && std::strcmp(argv[1], "--check-registered") == 0) {
+        return check_registered(argc - 2, argv + 2);
+    }
+
     const char* filter = (argc > 1) ? argv[1] : nullptr;
     set_log_level(LOG_LEVEL_ERROR);  // keep expected-failure noise out of test output
 

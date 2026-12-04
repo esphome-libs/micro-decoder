@@ -100,7 +100,9 @@ public:
     /// play_url().
     /// @return true if everything the config keeps is now allocated, including when there is
     /// nothing to keep. false if an allocation failed; the object stays usable, and the next
-    /// play_url() or play_buffer() tries again for whatever it needs.
+    /// play_url() or play_buffer() tries again for whatever it needs. Also false, with nothing
+    /// allocated, if the constructor could not allocate the event flags: such an object can
+    /// never play, and every play_*() call fails as well.
     bool prepare();
 
     /// @brief Sets the listener that receives decoded PCM and state change events
