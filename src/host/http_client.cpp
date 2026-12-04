@@ -103,9 +103,10 @@ public:
         }
         if (!request.ca_certificate.empty()) {
 #ifdef CURLOPT_CAINFO_BLOB
-            // CURL_BLOB_COPY: libcurl copies the data immediately, so .data() lifetime is fine.
+            // CURL_BLOB_COPY: libcurl copies the data immediately, so the view only has to
+            // outlive this call.
             curl_blob blob{
-                static_cast<void*>(const_cast<char*>(request.ca_certificate.data())),
+                static_cast<void*>(const_cast<char*>(request.ca_certificate.c_str())),
                 request.ca_certificate.size(),
                 CURL_BLOB_COPY,
             };

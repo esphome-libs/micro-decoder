@@ -80,6 +80,11 @@ static constexpr uint32_t MAX_HTTP_IDLE_BACKOFF_MS = 100;
 /// @brief Internal implementation state for DecoderSource (pImpl)
 struct DecoderSource::Impl {
     // Struct fields
+    /// @brief The caller's settings, fixed for the object's lifetime
+    /// @note Declared first so it is destroyed last, after both worker threads are joined:
+    /// the reader's HTTP client views http_user_agent and http_ca_certificate here rather
+    /// than copying them. Nothing changes this after the constructor, so those views never
+    /// see the strings reallocate.
     DecoderConfig config;
     EventFlags event_flags;
     RingBuffer ring_buffer;
@@ -329,7 +334,9 @@ struct DecoderSource::Impl {
     void reader_thread_main() {
         // One AudioReader for the thread's whole life, so a persistent reader keeps its HTTP
         // client (and, on ESP-IDF, the esp_http_client handle with its receive buffer and TLS
-        // transport) between playbacks instead of rebuilding it for each one
+        // transport) between playbacks instead of rebuilding it for each one. It views the
+        // user agent and CA certificate in this->config instead of copying them, which is
+        // safe because config outlives this thread and never changes (see its declaration).
         AudioReader reader(this->config.http_timeout_ms, this->config.http_read_timeout_ms,
                            this->config.reader_write_timeout_ms, this->config.http_rx_buffer_size,
                            this->config.http_user_agent, this->config.http_ca_certificate);

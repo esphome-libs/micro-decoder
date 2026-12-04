@@ -34,6 +34,7 @@ src/
   decoder_source.cpp     - thread lifecycle and orchestration
   audio_decoder.{h,cpp}  - FLAC/MP3/Opus/Vorbis/WAV decode loop
   audio_reader.{h,cpp}   - HTTP → RingBuffer
+  c_string_view.h        - CStringView: non-owning view of NUL-terminated text
   ring_buffer.{h,cpp}    - SPSC byte ring buffer; owns storage, zero-copy on both sides, no lock to move data
   md_transfer_buffer.{h,cpp} - flat staging buffer with start-pointer + length cursors (decoder output)
   types.cpp              - AudioStreamInfo, detect_audio_file_type{,_from_content}, audio_file_type_to_string

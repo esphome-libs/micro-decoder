@@ -1,0 +1,87 @@
+// Copyright 2026 Kevin Ahrendt
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+/// @file c_string_view.h
+/// @brief CStringView: a non-owning view of NUL-terminated text
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+namespace micro_decoder {
+
+/**
+ * @brief Non-owning view of text that is guaranteed to be NUL-terminated
+ *
+ * Lets text be handed to C APIs that take a `const char*` without copying it first. A plain
+ * std::string_view cannot do that: it may end anywhere inside a larger buffer. This view can
+ * only be built from a std::string or a string literal, both of which end in a NUL, so
+ * c_str() is always safe to pass on.
+ *
+ * @note The view holds a pointer, not a copy. The text it was built from must outlive every
+ * use of the view and must not be modified or reallocated meanwhile. Building one from a
+ * temporary std::string does not compile, which catches the most common way to break that.
+ */
+class CStringView {
+public:
+    /// @brief Constructs an empty view
+    constexpr CStringView() = default;
+
+    /// @brief Views the characters of a std::string the caller keeps alive
+    /// @note Implicit, like std::string_view's conversions, so a std::string can be passed
+    /// wherever a view is taken.
+    /// @param str Text to view; must outlive the view and stay unchanged while it is used
+    // cppcheck-suppress noExplicitConstructor  // converting is the point of a view type
+    CStringView(const std::string& str) : data_(str.c_str()), size_(str.size()) {}
+
+    /// @brief Views a string literal
+    /// @note The length is measured up to the first NUL rather than taken from N, so a
+    /// character array holding shorter text is viewed correctly too.
+    /// @param literal NUL-terminated character array
+    template <size_t N>
+    // cppcheck-suppress noExplicitConstructor  // lets a literal stand in for a view
+    constexpr CStringView(const char (&literal)[N])
+        : data_(literal), size_(std::char_traits<char>::length(literal)) {}
+
+    /// @brief Refuses a temporary, which would be destroyed while the view still points at it
+    CStringView(const std::string&&) = delete;
+
+    /// @brief Returns the text as a NUL-terminated C string
+    /// @return Pointer to the first character; never nullptr
+    constexpr const char* c_str() const {
+        return this->data_;
+    }
+
+    /// @brief Returns the length of the text, excluding the terminating NUL
+    /// @return Number of characters
+    constexpr size_t size() const {
+        return this->size_;
+    }
+
+    /// @brief Returns true when the text is empty
+    /// @return true if size() is 0
+    constexpr bool empty() const {
+        return this->size_ == 0;
+    }
+
+private:
+    // Pointer fields
+    const char* data_{""};
+
+    // size_t fields
+    size_t size_{0};
+};
+
+}  // namespace micro_decoder
