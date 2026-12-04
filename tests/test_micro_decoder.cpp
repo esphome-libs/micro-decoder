@@ -43,13 +43,31 @@
 #include "md_transfer_buffer.h"
 #include "platform/event_flags.h"
 #include "ring_buffer.h"
-
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdlib.h>  // setenv() is POSIX, so not guaranteed by <cstdlib>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+// The sanitizer runtimes count the bytes the program has live on the heap, which lets the
+// prepare() tests see whether a ring buffer was allocated. Both CI test jobs run under a
+// sanitizer; other builds skip those checks.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define MD_TEST_HEAP_STATS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define MD_TEST_HEAP_STATS 1
+#endif
+#endif
+#ifdef MD_TEST_HEAP_STATS
+#include <sanitizer/allocator_interface.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -167,13 +185,13 @@ static std::vector<uint8_t> make_wav(uint8_t channels, uint32_t sample_rate, siz
 static std::vector<uint8_t> make_ogg_page(const std::vector<uint8_t>& first_packet) {
     std::vector<uint8_t> page;
     page.insert(page.end(), {'O', 'g', 'g', 'S'});
-    page.push_back(0);              // stream structure version
-    page.push_back(0x02);           // header type: beginning of stream
-    page.insert(page.end(), 8, 0);  // granule position
-    push_u32le(page, 0x1D0DECAF);   // serial number
-    push_u32le(page, 0);            // page sequence number
-    push_u32le(page, 0);            // CRC (not validated by detection)
-    page.push_back(1);              // segment count
+    page.push_back(0);                                          // stream structure version
+    page.push_back(0x02);                                       // header type: beginning of stream
+    page.insert(page.end(), 8, 0);                              // granule position
+    push_u32le(page, 0x1D0DECAF);                               // serial number
+    push_u32le(page, 0);                                        // page sequence number
+    push_u32le(page, 0);                                        // CRC (not validated by detection)
+    page.push_back(1);                                          // segment count
     page.push_back(static_cast<uint8_t>(first_packet.size()));  // lacing value
     page.insert(page.end(), first_packet.begin(), first_packet.end());
     return page;
@@ -784,8 +802,8 @@ static bool test_detect_content_short_buffers() {
     }
     CHECK(detect_prefix(opus, 26) == AudioFileType::NONE);
     CHECK(detect_prefix(opus, 27) == AudioFileType::NONE);
-    CHECK(detect_prefix(opus, 28 + 4) == AudioFileType::NONE);   // "Opus" only
-    CHECK(detect_prefix(opus, 28 + 8) == AudioFileType::OPUS);   // full magic
+    CHECK(detect_prefix(opus, 28 + 4) == AudioFileType::NONE);  // "Opus" only
+    CHECK(detect_prefix(opus, 28 + 8) == AudioFileType::OPUS);  // full magic
 
     // Header claiming a 200-entry segment table but truncated inside it
     std::vector<uint8_t> truncated(opus.begin(), opus.begin() + 27);
@@ -1444,8 +1462,7 @@ static bool test_play_buffer_passthrough() {
         size_t frames;
     };
     const Case cases[] = {
-        {2, 44100, 4096},
-        {1, 22050, 3333},  // odd frame count, mono
+        {2, 44100, 4096}, {1, 22050, 3333},  // odd frame count, mono
     };
 
     for (const Case& c : cases) {
@@ -2718,6 +2735,380 @@ static bool test_persistent_threads_reader_reuses_connection() {
     return true;
 }
 
+// ============================================================================
+// DecoderSource: prepare()
+// ============================================================================
+
+/// @brief Counts this process's threads named like the library's workers
+/// Host thread stacks are mapped rather than taken from the heap, and libcurl and the OS
+/// start threads of their own, so counting the workers by name is how these tests see one
+/// being created or joined.
+/// @return false where thread names cannot be read
+static bool count_worker_threads(size_t& readers, size_t& decoders) {
+    readers = 0;
+    decoders = 0;
+    auto tally = [&](const char* name) {
+        if (std::strcmp(name, "md_reader") == 0) {
+            ++readers;
+        } else if (std::strcmp(name, "md_decoder") == 0) {
+            ++decoders;
+        }
+    };
+#if defined(__APPLE__)
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        return false;
+    }
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        thread_extended_info_data_t info{};
+        mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info),
+                        &info_count) == KERN_SUCCESS) {
+            tally(info.pth_name);
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                  count * sizeof(thread_act_t));
+    return true;
+#elif defined(__linux__)
+    DIR* dir = opendir("/proc/self/task");
+    if (dir == nullptr) {
+        return false;
+    }
+    while (const dirent* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        std::string path = std::string("/proc/self/task/") + entry->d_name + "/comm";
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (f == nullptr) {
+            continue;  // the thread exited while listing
+        }
+        char name[32] = {};
+        if (std::fgets(name, sizeof(name), f) != nullptr) {
+            name[std::strcspn(name, "\n")] = '\0';
+            tally(name);
+        }
+        std::fclose(f);
+    }
+    closedir(dir);
+    return true;
+#else
+    return false;
+#endif
+}
+
+/// @brief Waits for exactly this many reader and decoder threads to be running
+/// A new thread names itself once it runs, and a joined one can take a moment to leave the
+/// OS's list, so this polls briefly.
+/// @return true if the counts matched, or if thread names cannot be read here
+static bool wait_worker_threads(size_t readers, size_t decoders) {
+    size_t r = 0;
+    size_t d = 0;
+    uint64_t deadline = now_ms() + 2000;
+    do {
+        // cppcheck-suppress knownConditionTrueFalse  // false only off macOS and Linux
+        if (!count_worker_threads(r, d)) {
+            return true;
+        }
+        if (r == readers && d == decoders) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (now_ms() < deadline);
+    std::printf("    expected %zu reader / %zu decoder threads, have %zu / %zu\n", readers,
+                decoders, r, d);
+    return false;
+}
+
+/// @brief Returns the bytes the program has live on the heap, or 0 without a sanitizer
+static size_t heap_bytes() {
+#ifdef MD_TEST_HEAP_STATS
+    return __sanitizer_get_current_allocated_bytes();
+#else
+    return 0;
+#endif
+}
+
+/// @brief Large enough that a ring buffer stands out from every other allocation
+static constexpr size_t PREPARE_RING_BUFFER_SIZE = 1024 * 1024;
+
+static bool check_prepare_allocations(bool persistent_threads, bool persistent_ring_buffer) {
+    std::printf("  persistent_threads=%d persistent_ring_buffer=%d\n", persistent_threads,
+                persistent_ring_buffer);
+    DecoderConfig config;
+    config.persistent_threads = persistent_threads;
+    config.persistent_ring_buffer = persistent_ring_buffer;
+    config.ring_buffer_size = PREPARE_RING_BUFFER_SIZE;
+
+    size_t heap_before_construct = heap_bytes();
+    const size_t workers = persistent_threads ? 1 : 0;
+    DecoderSource src(config);
+    // Construction itself starts no threads, with or without prepare() to follow
+    CHECK(wait_worker_threads(0, 0));
+    size_t heap_before_prepare = heap_bytes();
+#ifdef MD_TEST_HEAP_STATS
+    // A persistent ring buffer is still claimed at construction, as before prepare() existed
+    CHECK_EQ(heap_before_prepare - heap_before_construct >= PREPARE_RING_BUFFER_SIZE,
+             persistent_ring_buffer);
+#else
+    (void)heap_before_construct;
+#endif
+
+    CHECK(src.prepare());
+    CHECK(wait_worker_threads(workers, workers));
+#ifdef MD_TEST_HEAP_STATS
+    if (!persistent_threads) {
+        // Nothing to create: not a single byte, and certainly no ring buffer
+        CHECK_EQ(heap_bytes(), heap_before_prepare);
+    } else {
+        // The workers allocate a little as they start, but no ring buffer
+        CHECK(heap_bytes() < heap_before_prepare + PREPARE_RING_BUFFER_SIZE / 2);
+    }
+#else
+    (void)heap_before_prepare;
+#endif
+
+    // Playback still works, and one-shot workers are still joined after it
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload);
+    CaptureListener listener;
+    src.set_listener(&listener);
+    CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(listener.pcm() == payload);
+    src.stop();
+    CHECK(wait_worker_threads(workers, workers));
+    return true;
+}
+
+static bool test_prepare_allocates_only_what_config_keeps() {
+    // prepare() allocates what the persistent options say to keep and nothing else. With
+    // neither option it must not start a thread or allocate a byte; with only
+    // persistent_ring_buffer the constructor already holds the buffer, so it adds nothing.
+    CHECK(check_prepare_allocations(false, false));
+    CHECK(check_prepare_allocations(false, true));
+    CHECK(check_prepare_allocations(true, false));
+    CHECK(check_prepare_allocations(true, true));
+    return true;
+}
+
+static bool test_prepare_reuses_threads_and_ring_buffer() {
+    // The threads prepare() creates must be the ones every later playback runs on: exactly
+    // one reader and one decoder exist from prepare() on, one decoder thread
+    // delivers all the audio, and one keep-alive connection carries every URL playback,
+    // which only a single reader (and so a single HTTP client) can do. The ring buffer
+    // is the one held since construction: the heap does not grow by another one.
+    DecoderConfig config;
+    config.persistent_threads = true;
+    config.persistent_ring_buffer = true;
+    config.ring_buffer_size = PREPARE_RING_BUFFER_SIZE;
+
+    std::vector<uint8_t> payload_url;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 4096, &payload_url, 0x12345678);
+    resp.chunk_size = 1024;
+    resp.keep_alive = true;
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    std::vector<uint8_t> payload_buf;
+    std::vector<uint8_t> wav = make_wav(1, 8000, 1000, &payload_buf, 0x9ABCDEF0);
+
+    ThreadIdListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.prepare());
+    CHECK(wait_worker_threads(1, 1));
+    size_t heap_after_prepare = heap_bytes();
+
+    static constexpr int ROUNDS = 3;
+    for (int round = 0; round < ROUNDS; ++round) {
+        listener.reset_capture();
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(listener.pcm() == payload_url);
+        CHECK(wait_worker_threads(1, 1));
+
+        listener.reset_capture();
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(listener.pcm() == payload_buf);
+        CHECK(wait_worker_threads(1, 1));
+    }
+    src.stop();
+
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+    CHECK_EQ(server.requests(), ROUNDS);
+    CHECK_EQ(server.connections(), 1);
+#ifdef MD_TEST_HEAP_STATS
+    CHECK(heap_bytes() < heap_after_prepare + PREPARE_RING_BUFFER_SIZE / 2);
+#else
+    (void)heap_after_prepare;
+#endif
+
+    server.stop();
+    return true;
+}
+
+static bool test_prepare_twice_and_after_play() {
+    // A second prepare(), or one after a playback, creates only what is missing. A
+    // persistent decoder created by play_buffer() gets its reader from a prepare() called
+    // mid-playback, and the next URL playback runs on those same two threads.
+    DecoderConfig config;
+    config.persistent_threads = true;
+    config.persistent_ring_buffer = true;
+    config.ring_buffer_size = PREPARE_RING_BUFFER_SIZE;
+
+    std::vector<uint8_t> payload_url;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 2048, &payload_url, 0x0F0F0F0F);
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    std::vector<uint8_t> payload_buf;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload_buf, 0xF0F0F0F0);
+
+    {
+        // Twice before any playback
+        ThreadIdListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        CHECK(src.prepare());
+        CHECK(wait_worker_threads(1, 1));
+        size_t heap_after_first = heap_bytes();
+        CHECK(src.prepare());
+        CHECK(wait_worker_threads(1, 1));
+#ifdef MD_TEST_HEAP_STATS
+        CHECK(heap_bytes() < heap_after_first + PREPARE_RING_BUFFER_SIZE / 2);
+#else
+        (void)heap_after_first;
+#endif
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(listener.pcm() == payload_buf);
+        CHECK(src.prepare());
+        CHECK(wait_worker_threads(1, 1));
+        CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+    }
+    CHECK(wait_worker_threads(0, 0));
+
+    {
+        // After a buffer playback has created only the decoder, while a second one is playing
+        ThreadIdListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(wait_worker_threads(0, 1));
+
+        listener.reset_capture();
+        listener.max_consume = 256;  // keep this playback going while prepare() runs
+        listener.consume_delay_ms = 1;
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+        CHECK(src.prepare());
+        CHECK(wait_worker_threads(1, 1));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(listener.pcm() == payload_buf);
+
+        listener.reset_capture();
+        listener.max_consume = SIZE_MAX;
+        listener.consume_delay_ms = 0;
+        CHECK(src.play_url(server.url("/stream")));
+        CHECK(pump_to_completion(src, listener));
+        CHECK(!listener.saw_state(DecoderState::FAILED));
+        CHECK(listener.pcm() == payload_url);
+        CHECK(wait_worker_threads(1, 1));
+        CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+    }
+    CHECK(wait_worker_threads(0, 0));
+
+    server.stop();
+    return true;
+}
+
+static bool test_prepare_then_destroy() {
+    // Destroying right after prepare(), with no playback ever handed to the workers, must
+    // shut both down cleanly, including while the reader may still be setting itself up.
+    // Repeated to give the sanitizers several chances at that window.
+    DecoderConfig config;
+    config.persistent_threads = true;
+    config.persistent_ring_buffer = true;
+
+    for (int i = 0; i < 20; ++i) {
+        CaptureListener listener;
+        {
+            DecoderSource src(config);
+            src.set_listener(&listener);
+            CHECK(src.prepare());
+        }
+        CHECK(wait_worker_threads(0, 0));
+        CHECK(listener.states.empty());
+    }
+
+    // Without a listener ever set, too
+    {
+        DecoderSource src(config);
+        CHECK(src.prepare());
+    }
+    CHECK(wait_worker_threads(0, 0));
+    return true;
+}
+
+static bool test_prepare_then_stop() {
+    // stop() with nothing playing after prepare() must leave the parked workers alone,
+    // report no state change, and leave them ready for the next playback.
+    DecoderConfig config;
+    config.persistent_threads = true;
+
+    std::vector<uint8_t> payload_url;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 2048, &payload_url, 0x55AA55AA);
+    TestHttpServer server;
+    CHECK(server.start(resp));
+
+    std::vector<uint8_t> payload_buf;
+    std::vector<uint8_t> wav = make_wav(1, 22050, 1500, &payload_buf, 0xAA55AA55);
+
+    ThreadIdListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.prepare());
+    CHECK(wait_worker_threads(1, 1));
+
+    uint64_t start = now_ms();
+    src.stop();
+    src.stop();
+    CHECK(now_ms() - start < 1000);
+    src.loop();
+    CHECK(listener.states.empty());
+    CHECK(src.state() == DecoderState::IDLE);
+    CHECK(wait_worker_threads(1, 1));
+
+    CHECK(src.play_url(server.url("/stream")));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(listener.pcm() == payload_url);
+
+    listener.reset_capture();
+    CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(listener.pcm() == payload_buf);
+
+    CHECK(wait_worker_threads(1, 1));
+    CHECK_EQ(listener.distinct_decoder_threads(), 1u);
+
+    server.stop();
+    return true;
+}
+
 static const TestCase TESTS[] = {
     {"detect_content_type", test_detect_content_type},
     {"detect_url_extension", test_detect_url_extension},
@@ -2765,6 +3156,11 @@ static const TestCase TESTS[] = {
      test_persistent_threads_reader_recovers_after_failure},
     {"persistent_threads_reader_reuses_connection",
      test_persistent_threads_reader_reuses_connection},
+    {"prepare_allocates_only_what_config_keeps", test_prepare_allocates_only_what_config_keeps},
+    {"prepare_reuses_threads_and_ring_buffer", test_prepare_reuses_threads_and_ring_buffer},
+    {"prepare_twice_and_after_play", test_prepare_twice_and_after_play},
+    {"prepare_then_destroy", test_prepare_then_destroy},
+    {"prepare_then_stop", test_prepare_then_stop},
 };
 
 int main(int argc, char* argv[]) {

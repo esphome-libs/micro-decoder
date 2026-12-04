@@ -83,6 +83,26 @@ public:
     DecoderSource(DecoderSource&&) = delete;
     DecoderSource& operator=(DecoderSource&&) = delete;
 
+    /// @brief Allocates the resources the config keeps for this object's lifetime, now
+    /// rather than at the first play_url() or play_buffer()
+    /// With DecoderConfig::persistent_threads this creates the reader and decoder threads
+    /// (with their stacks), parked until a playback is handed to them. With
+    /// DecoderConfig::persistent_ring_buffer it allocates the ring buffer, unless the
+    /// constructor already did. Call it early, for example at boot before other components
+    /// allocate, so these long-lived blocks do not land between shorter-lived ones and split
+    /// the heap.
+    /// @note Optional. Without it, play_url() and play_buffer() allocate on first use as
+    /// usual. Only what is not already held is allocated, so calling it again, or after a
+    /// playback, does nothing more. With neither persistent option set it does nothing.
+    /// @note Both threads are created, even if only play_buffer() will be used, which never
+    /// needs the reader.
+    /// @note The reader's HTTP client is not created here; it is still built on the first
+    /// play_url().
+    /// @return true if everything the config keeps is now allocated, including when there is
+    /// nothing to keep. false if an allocation failed; the object stays usable, and the next
+    /// play_url() or play_buffer() tries again for whatever it needs.
+    bool prepare();
+
     /// @brief Sets the listener that receives decoded PCM and state change events
     /// @note Must be called before play_url() or play_buffer(). Must not be called while
     /// playback is active. The listener must remain valid until stop() returns or the decoder
