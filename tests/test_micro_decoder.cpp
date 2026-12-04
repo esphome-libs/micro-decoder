@@ -41,6 +41,7 @@
 
 // Internal headers (tests link the static library and poke its internals)
 #include "audio_reader.h"
+#include "c_string_view.h"
 #include "md_transfer_buffer.h"
 #include "platform/event_flags.h"
 #include "ring_buffer.h"
@@ -84,7 +85,9 @@ extern "C" size_t __sanitizer_get_current_allocated_bytes();
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace micro_decoder;
@@ -460,6 +463,11 @@ public:
     size_t bytes_sent() const {
         return this->bytes_sent_.load();
     }
+    // Head of every request answered since start(), oldest first
+    std::vector<std::string> request_heads() const {
+        std::lock_guard<std::mutex> lock(this->heads_mutex_);
+        return this->request_heads_;
+    }
 
 private:
     void serve_loop() {
@@ -542,6 +550,10 @@ private:
             return false;  // an idle keep-alive connection, not a request
         }
         this->requests_.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(this->heads_mutex_);
+            this->request_heads_.push_back(request.substr(0, request.find("\r\n\r\n")));
+        }
 
         const Response& resp = this->response_;
         const bool endless = !resp.infinite_pattern.empty();
@@ -592,6 +604,8 @@ private:
     // Struct fields
     Response response_;
     std::thread thread_;
+    mutable std::mutex heads_mutex_;
+    std::vector<std::string> request_heads_;  // guarded by heads_mutex_
 
     // size_t / atomic fields
     std::atomic<size_t> bytes_sent_{0};
@@ -3176,6 +3190,106 @@ static bool test_prepare_then_stop() {
     return true;
 }
 
+static bool test_reader_views_request_text() {
+    // The reader views the user agent and CA certificate it is given instead of copying
+    // them, so a reader holds nothing on the heap, however long the text. A PEM bundle can
+    // run to several KB, which a copy would hold twice on a device. The sanitizer counts
+    // live bytes, so this shows nothing is kept, not that nothing was briefly allocated.
+    // Nothing here opens a connection, so the CA text need not be a real certificate.
+    const std::string user_agent(512, 'u');
+    const std::string ca_certificate(8192, 'c');
+    // A view of a temporary would dangle as soon as the constructor returned
+    static_assert(!std::is_constructible<CStringView, std::string&&>::value &&
+                      !std::is_constructible<CStringView, const std::string&&>::value,
+                  "CStringView must refuse a temporary std::string");
+    // None of these promise a NUL at the end, or text that stays unchanged
+    static_assert(!std::is_constructible<CStringView, const char*>::value &&
+                      !std::is_constructible<CStringView, std::string_view>::value &&
+                      !std::is_constructible<CStringView, std::nullptr_t>::value &&
+                      !std::is_constructible<CStringView, char(&)[4]>::value,
+                  "CStringView must refuse text without a NUL-termination guarantee");
+    static_assert(CStringView("abc").size() == 3 && CStringView("ab\0cd").size() == 2,
+                  "CStringView measures a literal up to its first NUL");
+    static_assert(std::is_constructible<CStringView, const std::string&>::value &&
+                      std::is_constructible<CStringView, const char(&)[4]>::value,
+                  "CStringView must accept a std::string the caller keeps and a literal");
+#ifdef MD_TEST_HEAP_STATS
+    const size_t heap_before = heap_bytes();
+#else
+    std::printf("  no sanitizer: heap check skipped\n");
+#endif
+    {
+        AudioReader reader(5000, 500, 25, 2048, user_agent, ca_certificate);
+#ifdef MD_TEST_HEAP_STATS
+        CHECK_EQ(heap_bytes(), heap_before);
+#endif
+    }
+    return true;
+}
+
+/// @brief Returns the User-Agent header line of an HTTP request head, or "" if it has none
+static std::string user_agent_line(const std::string& head) {
+    static constexpr const char* NAME = "\r\nUser-Agent:";
+    size_t start = head.find(NAME);
+    if (start == std::string::npos) {
+        return "";
+    }
+    start += 2;  // past the CRLF that ends the previous line
+    return head.substr(start, head.find("\r\n", start) - start);
+}
+
+static bool test_play_url_user_agent() {
+    // The configured user agent reaches the server on every request, including those of a
+    // later playback by a persistent reader, which reuses the view taken when its thread
+    // started. An empty one sends no User-Agent header at all on the host client.
+    std::vector<uint8_t> payload;
+    TestHttpServer::Response resp;
+    resp.content_type = "audio/wav";
+    resp.body = make_wav(2, 44100, 1024, &payload);
+
+    for (bool persistent : {false, true}) {
+        std::printf("  persistent_threads=%d\n", persistent);
+        TestHttpServer server;
+        CHECK(server.start(resp));
+        DecoderConfig config;
+        config.persistent_threads = persistent;
+        config.http_user_agent = "micro-decoder-test-agent/1.0 (user-agent check)";
+        CaptureListener listener;
+        DecoderSource src(config);
+        src.set_listener(&listener);
+        for (int playback = 0; playback < 2; ++playback) {
+            listener.reset_capture();
+            CHECK(src.play_url(server.url("/stream.wav")));
+            CHECK(pump_to_completion(src, listener));
+            CHECK(listener.pcm() == payload);
+        }
+        std::vector<std::string> heads = server.request_heads();
+        CHECK_EQ(heads.size(), 2);
+        for (const std::string& head : heads) {
+            CHECK(user_agent_line(head) ==
+                  "User-Agent: micro-decoder-test-agent/1.0 (user-agent check)");
+        }
+        server.stop();
+    }
+
+    // Empty: the platform client's default, which for libcurl is no header
+    TestHttpServer server;
+    CHECK(server.start(resp));
+    DecoderConfig config;
+    config.http_user_agent.clear();
+    CaptureListener listener;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    CHECK(src.play_url(server.url("/stream.wav")));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(listener.pcm() == payload);
+    std::vector<std::string> heads = server.request_heads();
+    CHECK_EQ(heads.size(), 1);
+    CHECK(user_agent_line(heads[0]).empty());
+    server.stop();
+    return true;
+}
+
 static const TestCase TESTS[] = {
     {"detect_content_type", test_detect_content_type},
     {"detect_url_extension", test_detect_url_extension},
@@ -3229,6 +3343,8 @@ static const TestCase TESTS[] = {
     {"prepare_during_url_playback", test_prepare_during_url_playback},
     {"prepare_then_destroy", test_prepare_then_destroy},
     {"prepare_then_stop", test_prepare_then_stop},
+    {"reader_views_request_text", test_reader_views_request_text},
+    {"play_url_user_agent", test_play_url_user_agent},
 };
 
 /// @brief Compares the TESTS table with the names CMake registers with ctest

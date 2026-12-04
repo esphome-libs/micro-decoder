@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "c_string_view.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -52,12 +54,14 @@ struct HttpRequest {
     std::string url;
 
     /// @brief User-Agent header value; empty uses the platform client's default
-    std::string user_agent;
+    /// @note Not copied: the text must outlive the HttpClient this request is opened on.
+    CStringView user_agent;
 
     /// @brief PEM-encoded CA certificate(s) used to verify HTTPS servers
     /// Empty falls back to the platform default trust store (certificate bundle on ESP-IDF,
     /// system trust store on host). Ignored for plain HTTP.
-    std::string ca_certificate;
+    /// @note Not copied: the text must outlive the HttpClient this request is opened on.
+    CStringView ca_certificate;
 
     /// @brief Polled while open() blocks; nullptr disables cancellation
     HttpCancelCheck cancel_check{nullptr};
@@ -88,9 +92,10 @@ struct HttpRequest {
  *
  * A client may be opened again after close(). Implementations are free to keep their
  * connection handle and buffers across that cycle instead of rebuilding them, so every
- * HttpRequest passed to one instance must differ only in url and the cancel hook. The
- * ca_certificate string must also stay alive and unchanged for as long as the instance:
- * the ESP-IDF client keeps a pointer to its characters rather than a copy.
+ * HttpRequest passed to one instance must differ only in url and the cancel hook. The text
+ * behind user_agent and ca_certificate is only viewed, never copied into the request, so it
+ * must stay alive and unchanged for as long as the instance: the ESP-IDF client goes on
+ * pointing at the certificate's characters after open() returns.
  *
  * @code
  *   HttpRequest request;

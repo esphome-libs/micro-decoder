@@ -129,6 +129,8 @@ set(DECODER_TESTS
     prepare_during_url_playback
     prepare_then_destroy
     prepare_then_stop
+    reader_views_request_text
+    play_url_user_agent
 )
 
 foreach(test_name IN LISTS DECODER_TESTS)

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "c_string_view.h"
 #include "micro_decoder/types.h"
 #include "platform/http_client.h"
 #include "ring_buffer.h"
@@ -40,7 +41,8 @@ enum class AudioReaderState : uint8_t {
  * @brief Reads raw audio data from an HTTP URL into a RingBuffer.
  *
  * Runs on the reader thread. Typical usage:
- *   1. Construct with the HTTP timeouts and receive buffer size.
+ *   1. Construct with the HTTP timeouts, receive buffer size, user agent, and CA certificate.
+ *      The last two are viewed rather than copied, so their text must outlive the reader.
  *   2. Call set_sink() to set the destination RingBuffer.
  *   3. Call start_url() to connect and detect the file type.
  *   4. Call run() in a loop until it returns FINISHED or FAILED.
@@ -60,7 +62,7 @@ class AudioReader {
 public:
     explicit AudioReader(uint32_t http_timeout_ms, uint32_t http_read_timeout_ms,
                          uint32_t write_timeout_ms, size_t http_rx_buffer_size,
-                         std::string user_agent, std::string ca_certificate);
+                         CStringView user_agent, CStringView ca_certificate);
     ~AudioReader();
 
     AudioReader(const AudioReader&) = delete;

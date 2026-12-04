@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
-#include <utility>
 
 namespace micro_decoder {
 
@@ -50,11 +49,11 @@ static uint64_t now_ms() {
 
 AudioReader::AudioReader(uint32_t http_timeout_ms, uint32_t http_read_timeout_ms,
                          uint32_t write_timeout_ms, size_t http_rx_buffer_size,
-                         std::string user_agent, std::string ca_certificate)
+                         CStringView user_agent, CStringView ca_certificate)
     : max_read_size_(http_rx_buffer_size == 0 ? DEFAULT_RX_BUFFER_SIZE : http_rx_buffer_size),
       write_timeout_ms_(write_timeout_ms) {
-    this->request_.user_agent = std::move(user_agent);
-    this->request_.ca_certificate = std::move(ca_certificate);
+    this->request_.user_agent = user_agent;
+    this->request_.ca_certificate = ca_certificate;
     this->request_.rx_buffer_size = http_rx_buffer_size;
     this->request_.connect_timeout_ms = http_timeout_ms;
     this->request_.read_timeout_ms = http_read_timeout_ms;
