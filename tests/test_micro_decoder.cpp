@@ -66,7 +66,10 @@
 #endif
 #endif
 #ifdef MD_TEST_HEAP_STATS
-#include <sanitizer/allocator_interface.h>
+// Declared here rather than through <sanitizer/allocator_interface.h>: the ASan and TSan
+// runtimes of both GCC and Clang export it, but GCC's sanitizer headers are not always
+// installed alongside its runtimes (they are missing on the CI image).
+extern "C" size_t __sanitizer_get_current_allocated_bytes();
 #endif
 
 #include <algorithm>
