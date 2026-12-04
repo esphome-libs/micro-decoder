@@ -31,6 +31,10 @@ namespace micro_decoder {
 
 static constexpr const char* TAG = "micro_decoder.decoder_source";
 
+// Worker thread names: the FreeRTOS task names on ESP-IDF, the pthread names on host
+static constexpr const char* READER_THREAD_NAME = "md_reader";
+static constexpr const char* DECODER_THREAD_NAME = "md_decoder";
+
 // ============================================================================
 // Event flag bits
 // ============================================================================
@@ -158,6 +162,43 @@ struct DecoderSource::Impl {
         return this->ring_buffer.create(this->config.ring_buffer_size);
     }
 
+    /// @brief Allocates whatever the config keeps for the object's lifetime and is not yet held
+    /// The ring buffer when persistent_ring_buffer is set, and both worker threads, parked on
+    /// their start flags, when persistent_threads is set. Never resets or frees anything, so
+    /// it is safe while a playback is active: a held ring buffer is left as is, and a worker
+    /// created here waits for a start bit that only play_*() sets.
+    /// @return true if everything the config keeps is now held
+    bool prepare() {
+        if (!this->config.persistent_ring_buffer && !this->config.persistent_threads) {
+            return true;
+        }
+        // Without event flags nothing can ever play, and a worker could never be handed a
+        // playback or told to exit, so there is nothing worth allocating
+        if (!this->initialized_) {
+            MD_LOGE(TAG, "Not initialized (event flags allocation failed)");
+            return false;
+        }
+        bool ok = true;
+        if (this->config.persistent_ring_buffer && !this->ring_buffer.allocated()) {
+            if (!this->ring_buffer.create(this->config.ring_buffer_size)) {
+                MD_LOGW(TAG, "Failed to allocate the ring buffer; will retry on playback");
+                ok = false;
+            }
+        }
+        if (this->config.persistent_threads) {
+            // Each is attempted even if the other fails; play_*() creates whatever is missing
+            if (!this->ensure_reader_thread()) {
+                MD_LOGW(TAG, "Failed to create the reader thread; will retry on playback");
+                ok = false;
+            }
+            if (!this->ensure_decoder_thread()) {
+                MD_LOGW(TAG, "Failed to create the decoder thread; will retry on playback");
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
     /// @brief Frees the ring buffer unless it is configured to persist
     /// @note Both workers must have reported the playback done first; they read and write
     /// the ring buffer.
@@ -245,16 +286,34 @@ struct DecoderSource::Impl {
         this->ring_buffer.wake_writer();
     }
 
+    /// @brief Makes sure a reader thread exists, parked until a playback is handed to it
+    /// @return false if no thread is alive and one could not be created
+    bool ensure_reader_thread() {
+        if (this->reader_thread.joinable()) {
+            return true;
+        }
+        // Always in internal RAM for lwip settings compatibility
+        ThreadConfig cfg{READER_THREAD_NAME, this->config.reader_stack_size,
+                         this->config.reader_priority, false};
+        return this->reader_thread.start(cfg, &Impl::reader_entry, this);
+    }
+
+    /// @brief Makes sure a decoder thread exists, parked until a playback is handed to it
+    /// @return false if no thread is alive and one could not be created
+    bool ensure_decoder_thread() {
+        if (this->decoder_thread.joinable()) {
+            return true;
+        }
+        ThreadConfig cfg{DECODER_THREAD_NAME, this->config.decoder_stack_size,
+                         this->config.decoder_priority, this->config.decoder_stack_in_psram};
+        return this->decoder_thread.start(cfg, &Impl::decoder_entry, this);
+    }
+
     /// @brief Makes sure a reader thread exists and hands it the playback in this->url
     /// @return false if no thread is alive and one could not be created
     bool launch_reader() {
-        if (!this->reader_thread.joinable()) {
-            // Always in internal RAM for lwip settings compatibility
-            ThreadConfig cfg{"md_reader", this->config.reader_stack_size,
-                             this->config.reader_priority, false};
-            if (!this->reader_thread.start(cfg, &Impl::reader_entry, this)) {
-                return false;
-            }
+        if (!this->ensure_reader_thread()) {
+            return false;
         }
         this->reader_active_ = true;
         this->event_flags.set(FLAG_READER_START);
@@ -264,12 +323,8 @@ struct DecoderSource::Impl {
     /// @brief Makes sure a decoder thread exists and hands it the active playback
     /// @return false if no thread is alive and one could not be created
     bool launch_decoder() {
-        if (!this->decoder_thread.joinable()) {
-            ThreadConfig cfg{"md_decoder", this->config.decoder_stack_size,
-                             this->config.decoder_priority, this->config.decoder_stack_in_psram};
-            if (!this->decoder_thread.start(cfg, &Impl::decoder_entry, this)) {
-                return false;
-            }
+        if (!this->ensure_decoder_thread()) {
+            return false;
         }
         this->decoder_active_ = true;
         this->event_flags.set(FLAG_DECODER_START);
@@ -322,6 +377,7 @@ struct DecoderSource::Impl {
     /// @param arg Pointer to the owning Impl
     /// @return Always nullptr; the result is unused
     static void* reader_entry(void* arg) {
+        set_current_thread_name(READER_THREAD_NAME);
         static_cast<Impl*>(arg)->reader_thread_main();
         return nullptr;
     }
@@ -419,6 +475,7 @@ struct DecoderSource::Impl {
     /// @param arg Pointer to the owning Impl
     /// @return Always nullptr; the result is unused
     static void* decoder_entry(void* arg) {
+        set_current_thread_name(DECODER_THREAD_NAME);
         static_cast<Impl*>(arg)->decoder_thread_main();
         return nullptr;
     }
@@ -584,6 +641,10 @@ DecoderSource::DecoderSource(const DecoderConfig& config)
 DecoderSource::~DecoderSource() {
     this->stop();
     this->impl_->shutdown_threads();
+}
+
+bool DecoderSource::prepare() {
+    return this->impl_->prepare();
 }
 
 void DecoderSource::set_listener(DecoderListener* listener) {
