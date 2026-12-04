@@ -2856,6 +2856,12 @@ static bool check_prepare_allocations(bool persistent_threads, bool persistent_r
     config.persistent_ring_buffer = persistent_ring_buffer;
     config.ring_buffer_size = PREPARE_RING_BUFFER_SIZE;
 
+    // Declared before src so they outlive it: if a check fails mid-playback, the destructor
+    // stops the decoder while the listener and buffer it is using still exist
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload);
+    CaptureListener listener;
+
     size_t heap_before_construct = heap_bytes();
     const size_t workers = persistent_threads ? 1 : 0;
     DecoderSource src(config);
@@ -2885,9 +2891,6 @@ static bool check_prepare_allocations(bool persistent_threads, bool persistent_r
 #endif
 
     // Playback still works, and one-shot workers are still joined after it
-    std::vector<uint8_t> payload;
-    std::vector<uint8_t> wav = make_wav(2, 44100, 1024, &payload);
-    CaptureListener listener;
     src.set_listener(&listener);
     CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
     CHECK(pump_to_completion(src, listener));
