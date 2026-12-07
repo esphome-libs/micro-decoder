@@ -73,7 +73,7 @@ RTF (Real-Time Factor) = decode_time / audio_duration. Lower is better:
 
 ## Regenerating Test Audio
 
-To regenerate the embedded audio headers from a different source file:
+The benchmark links its clips, `main/clip.{flac,mp3,opus,ogg,wav}`, into flash with ESP-IDF's `EMBED_FILES` (see `main/CMakeLists.txt`). The repository includes them; to regenerate them from a different source file:
 
 1. Download the source FLAC from [Musopen](https://musopen.org/) or [Archive.org](https://archive.org/)
 2. Run the conversion script:
@@ -82,7 +82,7 @@ To regenerate the embedded audio headers from a different source file:
 python3 convert_audio.py -i path/to/eroica.flac -s 60 -d 10
 ```
 
-This extracts a 10-second clip starting at 1:00, encodes to all five formats (48 kHz mono), and generates C headers in `main/`.
+This extracts a 10-second clip starting at 1:00, encodes to all five formats (48 kHz mono), and writes the clips to `main/`, replacing the ones in the repository.
 
 ## File Structure
 
@@ -91,13 +91,13 @@ decode_benchmark/
 ├── main/
 │   ├── CMakeLists.txt          # ESP-IDF component file
 │   ├── main.cpp                # Benchmark code
-│   ├── test_audio_flac.h       # Embedded FLAC data
-│   ├── test_audio_mp3.h        # Embedded MP3 data
-│   ├── test_audio_opus.h       # Embedded Opus data
-│   ├── test_audio_vorbis.h     # Embedded Vorbis data
-│   └── test_audio_wav.h        # Embedded WAV data
+│   ├── clip.flac               # FLAC clip, embedded in flash
+│   ├── clip.mp3                # MP3 clip, embedded in flash
+│   ├── clip.opus               # Opus clip, embedded in flash
+│   ├── clip.ogg                # Vorbis clip, embedded in flash
+│   └── clip.wav                # WAV clip, embedded in flash
 ├── CMakeLists.txt              # ESP-IDF project file
-├── convert_audio.py            # Audio-to-header conversion script
+├── convert_audio.py            # Clip encoding script
 ├── partitions_4mb.csv          # Custom partition table
 ├── sdkconfig.defaults          # Shared ESP-IDF configuration
 ├── sdkconfig.defaults.esp32    # ESP32 PSRAM and flash settings

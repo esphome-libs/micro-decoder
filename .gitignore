@@ -52,6 +52,8 @@ log/
 
 # Test outputs
 *.wav
+# The benchmark clip, embedded in the ESP32 app
+!examples/decode_benchmark/main/clip.wav
 *.aac
 *.pcm
 test_output/
