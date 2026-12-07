@@ -66,6 +66,7 @@ bool AudioDecoder::start(AudioFileType file_type) {
     this->stream_info_.reset();
     this->stream_info_sent_ = false;
     this->end_of_file_ = false;
+    this->flac_output_may_be_pending_ = false;
     this->potentially_failed_count_ = 0;
     this->acquired_data_ = nullptr;
     this->acquired_available_ = 0;
@@ -144,7 +145,8 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
             input_empty =
                 (this->acquired_available_ == 0) && (this->source_ring_buffer_->available() == 0);
         }
-        if (this->output_buffer_.available() == 0 && input_empty) {
+        if (this->output_buffer_.available() == 0 && input_empty &&
+            !this->flac_output_may_be_pending_) {
             this->release_acquired();
             return AudioDecoderState::FINISHED;
         }
@@ -206,6 +208,13 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
 
         if (input_len == 0) {
             state = FileDecoderState::IDLE;
+#ifdef MICRO_DECODER_CODEC_FLAC
+            if (this->file_type_ == AudioFileType::FLAC) {
+                // micro-flac (>= 0.4.0) can hold part of a decoded frame back, e.g. the first
+                // frame of a stream with no STREAMINFO. Calls with no input output it.
+                state = this->decode_flac(nullptr, 0, bytes_consumed);
+            }
+#endif
         } else {
             bytes_consumed = 0;
             switch (this->file_type_) {
@@ -238,6 +247,18 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
                 default:
                     state = FileDecoderState::IDLE;
                     break;
+            }
+
+            // A codec that reports consuming more than it was given would push the input
+            // cursor past the end. micro-flac before 0.3.0 does this after some frame header
+            // errors, reporting the previous frame's length.
+            if (bytes_consumed > input_len) {
+                // %lu: newlib-nano's printf on ESP-IDF may not support %zu
+                MD_LOGE(TAG, "Codec consumed %lu bytes of %lu",
+                        static_cast<unsigned long>(bytes_consumed),
+                        static_cast<unsigned long>(input_len));
+                this->release_acquired();
+                return AudioDecoderState::FAILED;
             }
 
             // Advance the input source
@@ -283,6 +304,14 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
 #ifdef MICRO_DECODER_CODEC_FLAC
 AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, size_t len,
                                                          size_t& bytes_consumed) {
+    // A call with no input only drains pending output. Only micro-flac >= 0.4.0 documents a
+    // null input as allowed with length 0, so point at an empty buffer instead.
+    static const uint8_t NO_INPUT = 0;
+    const bool draining = (len == 0);
+    if (data == nullptr) {
+        data = &NO_INPUT;
+    }
+
     size_t codec_consumed = 0;
     size_t samples_decoded = 0;
 
@@ -296,8 +325,14 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
         if (samples_decoded > 0 && this->stream_info_.has_value()) {
             this->output_buffer_.increase_length(this->stream_info_.value().samples_to_bytes(
                 static_cast<uint32_t>(samples_decoded)));
+            this->flac_output_may_be_pending_ = true;
+        } else if (draining) {
+            this->flac_output_may_be_pending_ = false;
+            return FileDecoderState::IDLE;
         }
     } else if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
+        // A stream with no STREAMINFO leaves its first frame pending here
+        this->flac_output_may_be_pending_ = true;
         const auto& info = this->flac_decoder_->get_stream_info();
         this->stream_info_ =
             AudioStreamInfo(static_cast<uint8_t>(info.bits_per_sample()),
@@ -312,9 +347,12 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
             }
         }
     } else if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
+        this->flac_output_may_be_pending_ = false;
         return FileDecoderState::END_OF_FILE;
     } else if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
-        return FileDecoderState::MORE_TO_PROCESS;
+        // Never returned while output is pending
+        this->flac_output_may_be_pending_ = false;
+        return draining ? FileDecoderState::IDLE : FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
         const auto& info = this->flac_decoder_->get_stream_info();
         this->free_buffer_required_ =
@@ -325,9 +363,43 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
                 return FileDecoderState::FAILED;
             }
         }
+    } else if (!this->stream_info_.has_value()) {
+        // Errors before HEADER_READY (container detection, metadata, the first-frame search of
+        // a stream with no STREAMINFO) latch: every later call returns the same code
+        MD_LOGE(TAG, "FLAC decoder failed reading the header: %d", static_cast<int>(result));
+        return FileDecoderState::FAILED;
     } else {
-        MD_LOGE(TAG, "FLAC decoder failed: %d", static_cast<int>(result));
-        return FileDecoderState::POTENTIALLY_FAILED;
+        switch (result) {
+            // Corrupt frame data. The decoder drops the frame, reports the bytes it read as
+            // consumed, and parses the next frame header from there, so skipping past the bad
+            // bytes resyncs on the next valid frame.
+            case micro_flac::FLAC_DECODER_ERROR_BAD_BLOCK_SIZE:
+            case micro_flac::FLAC_DECODER_ERROR_BAD_HEADER:
+            case micro_flac::FLAC_DECODER_ERROR_BAD_LPC_PARAMS:
+            case micro_flac::FLAC_DECODER_ERROR_BAD_RICE_PARTITION:
+            case micro_flac::FLAC_DECODER_ERROR_BAD_SAMPLE_DEPTH:
+            case micro_flac::FLAC_DECODER_ERROR_BAD_SAMPLE_RATE:
+            case micro_flac::FLAC_DECODER_ERROR_BLOCK_SIZE_NOT_DIVISIBLE_RICE:
+            case micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH:
+            // Only micro-flac before 0.4.0 returns this: a frame header whose format
+            // differs from STREAMINFO's, most likely a damaged one since CRCs aren't checked
+            case micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH:
+            case micro_flac::FLAC_DECODER_ERROR_RESERVED_CHANNEL_ASSIGNMENT:
+            case micro_flac::FLAC_DECODER_ERROR_RESERVED_RESIDUAL_CODING_METHOD:
+            case micro_flac::FLAC_DECODER_ERROR_RESERVED_SUBFRAME_TYPE:
+            case micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND:
+                // Debug only: a resync through garbage hits this every few bytes
+                MD_LOGD(TAG, "FLAC frame error, resyncing: %d", static_cast<int>(result));
+                return FileDecoderState::POTENTIALLY_FAILED;
+            default:
+                // Not recoverable here: Ogg demux errors latch, a failed allocation fails again
+                // on every frame, the rest are caller or internal errors. A mid-stream format
+                // change (micro-flac >= 0.4.0) is recoverable in the codec, but this layer has
+                // no way to reconfigure the listener, so it stops rather than output the new
+                // format's samples as the old one's.
+                MD_LOGE(TAG, "FLAC decoder failed: %d", static_cast<int>(result));
+                return FileDecoderState::FAILED;
+        }
     }
 
     return FileDecoderState::MORE_TO_PROCESS;

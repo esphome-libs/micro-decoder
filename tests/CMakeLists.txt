@@ -54,6 +54,14 @@ target_link_libraries(test_micro_decoder PRIVATE micro_decoder)
 # The tests exercise internal pieces (TransferBuffer, RingBuffer, EventFlags)
 # alongside the public API
 target_include_directories(test_micro_decoder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+# audio_decoder.h, which the FLAC error tests drive directly, includes each enabled codec's
+# header. The library links its codecs privately, so take their headers and definitions
+# from the codec targets; they are in the link already.
+foreach(codec_target IN ITEMS micro_flac micro_mp3 micro_opus micro_vorbis micro_wav)
+    if(TARGET ${codec_target})
+        target_link_libraries(test_micro_decoder PRIVATE ${codec_target})
+    endif()
+endforeach()
 target_compile_options(test_micro_decoder PRIVATE
     -Wall
     -Wextra
@@ -103,6 +111,10 @@ set(DECODER_TESTS
     play_buffer_failure_and_reuse
     destructor_while_playing
     play_url_stream
+    flac_round_trip
+    flac_header_error_fails_at_once
+    flac_recovers_after_corrupt_frame
+    flac_corrupt_tail
     play_url_small_ring_buffer
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback
