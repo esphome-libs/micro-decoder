@@ -40,6 +40,7 @@
 #include "micro_decoder/types.h"
 
 // Internal headers (tests link the static library and poke its internals)
+#include "audio_decoder.h"
 #include "audio_reader.h"
 #include "c_string_view.h"
 #include "md_transfer_buffer.h"
@@ -1872,6 +1873,72 @@ static bool test_flac_round_trip() {
            check_flac_round_trip(1, 5000, true, 13);      // HTTP, mono, tiny chunks
 }
 
+static bool test_flac_header_error_fails_at_once() {
+    // An error before the stream info is known latches in micro-flac, so retrying is
+    // pointless: the first decode() call must fail rather than mark it potentially failed
+    std::vector<uint8_t> flac = make_flac(2, 4096, 4096);
+    flac[7] = 33;  // STREAMINFO length: the spec fixes it at 34
+
+    CaptureListener listener;
+    AudioDecoder decoder(64 * 1024);
+    decoder.set_source(flac.data(), flac.size());
+    CHECK(decoder.start(AudioFileType::FLAC));
+    CHECK(decoder.decode(true, &listener, 0) == AudioDecoderState::FAILED);
+    CHECK(listener.pcm().empty());
+    return true;
+}
+
+static bool test_flac_recovers_after_corrupt_frame() {
+    // A frame with a broken sync code is dropped and decoding resumes at the next frame.
+    // micro-flac 0.4.0 checks for a sync code every 5 bytes after an error, and micro-flac
+    // before 0.3.0 skips the previous frame's length, so frames of 4020 bytes (1002 stereo
+    // samples, a multiple of 5) let both land on the next frame.
+    constexpr uint16_t BLOCK = 1002;
+    constexpr size_t FRAME_BYTES = 8 + 2 * (1 + 2 * BLOCK) + 2;  // header, subframes, CRC
+    constexpr size_t FIRST_FRAME = 4 + 4 + 34;                   // magic, STREAMINFO
+    constexpr size_t SAMPLE_BYTES = static_cast<size_t>(BLOCK) * 2 * 2;
+    static_assert(FRAME_BYTES % 5 == 0, "frame length must keep the resync aligned");
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> flac = make_flac(2, 4 * BLOCK, BLOCK, &payload);
+    CHECK(flac[FIRST_FRAME + FRAME_BYTES] == 0xFF);
+    flac[FIRST_FRAME + FRAME_BYTES] = 0x00;  // frame 1's sync code
+
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+    CHECK(src.play_buffer(flac.data(), flac.size(), AudioFileType::FLAC));
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(src.state() == DecoderState::IDLE);
+    // Every frame but frame 1
+    std::vector<uint8_t> expected(payload.begin(), payload.begin() + SAMPLE_BYTES);
+    expected.insert(expected.end(), payload.begin() + 2 * SAMPLE_BYTES, payload.end());
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), expected.size());
+    CHECK(pcm == expected);
+    return true;
+}
+
+static bool test_flac_corrupt_tail() {
+    // Garbage after the last frame. micro-flac before 0.3.0 reports the previous frame's
+    // length as consumed, more than is left; that must not move the input cursor past the
+    // end (the sanitizer build catches the over-read). Either ending is fine, but every
+    // frame before the garbage must come out.
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> flac = make_flac(2, 8192, 4096, &payload);
+    flac.insert(flac.end(), {0x12, 0x34, 0x56, 0x78, 0x9A});
+
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+    CHECK(src.play_buffer(flac.data(), flac.size(), AudioFileType::FLAC));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(listener.pcm() == payload);
+    return true;
+}
+
 static bool test_play_url_small_ring_buffer() {
     // A ring buffer far smaller than the stream, with a slow listener, keeps the ring
     // full and makes the reader's reads land on every wrap alignment: the HTTP client
@@ -3452,6 +3519,9 @@ static const TestCase TESTS[] = {
     {"destructor_while_playing", test_destructor_while_playing},
     {"play_url_stream", test_play_url_stream},
     {"flac_round_trip", test_flac_round_trip},
+    {"flac_header_error_fails_at_once", test_flac_header_error_fails_at_once},
+    {"flac_recovers_after_corrupt_frame", test_flac_recovers_after_corrupt_frame},
+    {"flac_corrupt_tail", test_flac_corrupt_tail},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
