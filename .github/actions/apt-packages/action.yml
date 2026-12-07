@@ -70,7 +70,9 @@ runs:
         # the mirror fallback time to finish inside the jobs' timeouts. Restores take seconds.
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: "2"
       with:
-        path: ~/.cache/apt-debs/*.deb
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
         key: ${{ steps.key.outputs.key }}
         # Only jobs that don't save fall back to the previous image's entry. A saving run that
         # did would store those same old debs under the new image's key, and repeated image
@@ -116,36 +118,34 @@ runs:
           fi
           apt_get "${left}" "$@"
         }
-        # Refreshes the package lists at most once. A failing third-party source must not stop
-        # what follows; the install or download after it reports real failures.
-        refreshed=false
-        refresh_lists() {
-          if [ "${refreshed}" = false ]; then
-            refreshed=true
-            net_apt update || true
-          fi
-        }
-
         # No hash check: apt matches a cached deb by name and size only, but only someone able to
         # write the cache entry could plant a deb that passes, and actions/cache extracts with
         # `tar -P`, so they could write files anywhere without one. That is guarded by limiting
-        # who can write main's cache scope, not here.
+        # who can write main's cache scope, not here. The same holds for the package lists an
+        # entry may carry: they skip apt's signature check exactly as the debs do.
         if [ -n "${RESTORED_KEY}" ] && compgen -G "${debs}/*.deb" > /dev/null; then
+          # An entry the seed resolved against refreshed lists carries those lists, so its debs
+          # always match the lists that pick them, however many revisions Ubuntu publishes after
+          # it. Only this image's entry is trusted to carry lists for this image's sources; a
+          # previous image's entry installs against this image's own lists, as one without them.
+          swapped_lists=false
+          if [ "${EXACT_HIT}" = "true" ] && [ -d "${debs}/lists" ]; then
+            sudo mv /var/lib/apt/lists /var/lib/apt/lists.image
+            sudo mkdir -p /var/lib/apt/lists/partial
+            sudo cp "${debs}/lists/"* /var/lib/apt/lists/
+            swapped_lists=true
+          fi
           if apt_get 180 install --no-download "${package_list[@]}"; then
             echo "Installed ${PACKAGES} from cache entry ${RESTORED_KEY}"
             exit 0
           fi
-          repair_dpkg
-          # The seed saves debs resolved against refreshed lists when the image's lists name a
-          # version the mirror no longer has (Ubuntu replaced it after the image was built). Those
-          # debs install once this job's lists are refreshed too, which only fetches the lists.
-          refresh_lists
-          if apt_get 180 install --no-download "${package_list[@]}"; then
-            echo "Installed ${PACKAGES} from cache entry ${RESTORED_KEY} after refreshing the package lists"
-            exit 0
-          fi
           echo "::warning::Cached packages from ${RESTORED_KEY} did not install; downloading from the mirror instead"
           repair_dpkg
+          # The download below starts from the image's own lists, like any other.
+          if [ "${swapped_lists}" = true ]; then
+            sudo rm -rf /var/lib/apt/lists
+            sudo mv /var/lib/apt/lists.image /var/lib/apt/lists
+          fi
         fi
 
         # A job that doesn't save keeps what it restored: the download reuses every deb whose name
@@ -161,11 +161,11 @@ runs:
         # Try the image's own package lists first: they are usually fresh enough, and refreshing
         # them is the step a congested mirror makes slow. Refresh only if that download fails;
         # the retry resumes the partial downloads.
+        refreshed=false
         if ! download; then
-          if [ "${refreshed}" = true ]; then
-            exit 1
-          fi
-          refresh_lists
+          # A failing third-party source must not stop the retry; the download reports real failures.
+          net_apt update || true
+          refreshed=true
           download
         fi
         apt_get 180 install --no-download "${package_list[@]}"
@@ -177,16 +177,24 @@ runs:
           exit 1
         fi
 
-        # Debs resolved against refreshed lists are saved too: jobs that restore them refresh
-        # their own lists when the image's don't match (see above). Without this, one package the
-        # mirror replaced after the image was built would leave every job downloading until the
-        # next image. There is nothing to save when the image had every package.
+        # Nothing to save when the image had every package.
+        if ! compgen -G "${debs}/*.deb" > /dev/null; then
+          exit 0
+        fi
+        # Debs resolved against refreshed lists only install against those lists: the image's
+        # name a version the mirror replaced, and a later refresh may name a newer one still. So
+        # the entry carries the lists it was resolved against (the indexes and Release files apt
+        # reads; translations and the lock are left out). Without this, one package the mirror
+        # replaced after the image was built would leave every job downloading until the next
+        # image.
         if [ "${refreshed}" = true ]; then
-          echo "The download needed apt-get update; restoring jobs will refresh their lists to match"
+          mkdir -p "${debs}/lists"
+          sudo find /var/lib/apt/lists -maxdepth 1 -type f \
+            \( -name '*_Packages*' -o -name '*Release*' \) -exec cp -t "${debs}/lists" {} +
+          sudo chown -R "$(id -u):$(id -g)" "${debs}/lists"
+          echo "The download needed apt-get update; saving the refreshed package lists with the debs"
         fi
-        if compgen -G "${debs}/*.deb" > /dev/null; then
-          echo "saveable=true" >> "${GITHUB_OUTPUT}"
-        fi
+        echo "saveable=true" >> "${GITHUB_OUTPUT}"
 
     - name: Save packages to the cache
       id: save
@@ -196,7 +204,9 @@ runs:
         && steps.install.outputs.saveable == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.cache/apt-debs/*.deb
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
         key: ${{ steps.key.outputs.key }}
 
     # actions/cache/save only warns when an upload fails, which would leave the seed green while
@@ -207,7 +217,9 @@ runs:
       if: steps.save.outcome == 'success'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.cache/apt-debs/*.deb
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
         key: ${{ steps.key.outputs.key }}
         lookup-only: true
 
