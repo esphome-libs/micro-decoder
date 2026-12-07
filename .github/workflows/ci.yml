@@ -195,47 +195,39 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir tests/build-tsan --output-on-failure
 
-  platformio:
-    name: PlatformIO Build
+  # The ESP32 apps in examples/, built as their READMEs build them: one build directory per
+  # target with its sdkconfig inside (ESP-IDF adds the target's sdkconfig.defaults.<target>).
+  esp-idf:
+    name: ESP-IDF Build (${{ matrix.example }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    container: espressif/idf:v5.5.6
     strategy:
+      fail-fast: false
       matrix:
         include:
           - example: decode_benchmark
-            environments: esp32,esp32s3
+            builds: esp32 esp32s3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Cache PlatformIO
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.platformio
-            examples/${{ matrix.example }}/.pio
-            examples/${{ matrix.example }}/managed_components
-          key: pio-core-6.1.19-${{ matrix.example }}-${{ hashFiles(format('examples/{0}/platformio.ini', matrix.example), format('examples/{0}/dependencies.lock', matrix.example)) }}
-          restore-keys: |
-            pio-core-6.1.19-${{ matrix.example }}-
-
-      - name: Install PlatformIO
-        # The pinned pioarduino platform requires SCons 4.8.1, as used by Core 6.1.19.
-        # Core 6.2 replaces it with 4.11.1 during the build (pioarduino/platform-espressif32#529).
-        run: pip install "platformio==6.1.19"
-
-      # This is the only build that compiles the component's ESP-only code paths, so it is
-      # where their warnings have to be errors. The example's platformio.ini turns ENABLE_WERROR
-      # on through board_build.cmake_extra_args against a pinned platform version.
+      # This is the only build that compiles the component's ESP-only code paths, so it is where
+      # their warnings have to be errors. ENABLE_WERROR is safe here because the container pins
+      # the ESP-IDF version: a new toolchain warning can only appear on a deliberate bump.
       - name: Build ${{ matrix.example }}
+        shell: bash
+        env:
+          EXAMPLE: ${{ matrix.example }}
+          BUILDS: ${{ matrix.builds }}
         run: |
-          IFS=',' read -ra ENVS <<< "${{ matrix.environments }}"
-          for env in "${ENVS[@]}"; do
-            echo "Building environment: $env"
-            pio run -d examples/${{ matrix.example }} -e "$env"
+          # The container runs as root over a checkout owned by the runner user; without this,
+          # ESP-IDF's git describe for the project version fails as a dubious-ownership error.
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh"
+          cd "examples/$EXAMPLE"
+          for b in $BUILDS; do
+            echo "Building $b"
+            idf.py -B "build/$b" -DSDKCONFIG="build/$b/sdkconfig" -DENABLE_WERROR=ON set-target "$b" build
           done
 
   # Single aggregating status for branch protection: require only "CI success" instead of every job.
@@ -252,7 +244,7 @@ jobs:
       - build
       - test
       - test-tsan
-      - platformio
+      - esp-idf
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

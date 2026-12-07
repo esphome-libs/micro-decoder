@@ -25,24 +25,27 @@ The same source recording is used by the microFLAC, microMP3, microOpus, and mic
 
 ## Building and Running
 
-### PlatformIO
+### Prerequisites
+
+- ESP-IDF (CI builds with v5.5)
+- ESP32 or ESP32-S3 development board with PSRAM
+
+### Build and Flash
+
+The project takes the library from this repository through `EXTRA_COMPONENT_DIRS` in `CMakeLists.txt`. ESP-IDF names a component after its directory, so the repository checkout must be named micro-decoder, the default git clone name. From this directory, with one build directory per target:
 
 ```bash
-# Build for ESP32-S3
-pio run -e esp32s3
-
-# Build and flash for ESP32-S3
-pio run -e esp32s3 -t upload -t monitor
-
-# Build for ESP32
-pio run -e esp32
+# ESP32 or ESP32-S3
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
 ```
 
-### ESP-IDF
+ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
+
+To customize the configuration, edit `sdkconfig.defaults` (all targets) or `sdkconfig.defaults.<target>`, then delete that target's `build/<target>/sdkconfig` so the next build picks up the change. For the full ESP-IDF configuration:
 
 ```bash
-idf.py set-target esp32s3
-idf.py build flash monitor
+idf.py -B build/esp32s3 menuconfig
 ```
 
 ## Expected Output
@@ -79,13 +82,13 @@ To regenerate the embedded audio headers from a different source file:
 python3 convert_audio.py -i path/to/eroica.flac -s 60 -d 10
 ```
 
-This extracts a 10-second clip starting at 1:00, encodes to all five formats (48 kHz mono), and generates C headers in `src/`.
+This extracts a 10-second clip starting at 1:00, encodes to all five formats (48 kHz mono), and generates C headers in `main/`.
 
 ## File Structure
 
 ```api
 decode_benchmark/
-├── src/
+├── main/
 │   ├── CMakeLists.txt          # ESP-IDF component file
 │   ├── main.cpp                # Benchmark code
 │   ├── test_audio_flac.h       # Embedded FLAC data
@@ -96,7 +99,6 @@ decode_benchmark/
 ├── CMakeLists.txt              # ESP-IDF project file
 ├── convert_audio.py            # Audio-to-header conversion script
 ├── partitions_4mb.csv          # Custom partition table
-├── platformio.ini              # PlatformIO configuration
 ├── sdkconfig.defaults          # Shared ESP-IDF configuration
 ├── sdkconfig.defaults.esp32    # ESP32 PSRAM and flash settings
 ├── sdkconfig.defaults.esp32s3  # ESP32-S3 PSRAM, flash, and cache settings

@@ -91,14 +91,39 @@ runs:
         read -ra package_list <<< "${PACKAGES}"
         # Every apt call is bounded; timeout runs under sudo so it can kill apt-get itself. Each
         # install names packages, never .deb files, so apt takes a cached deb only where its name
-        # and size match the version the image's package lists pick; an entry that is incomplete
-        # or holds other versions (a previous image's, say) fails --no-download and falls through
-        # to the download. A named .deb would be installed whatever its version.
+        # and size match the version the package lists pick; an entry that is incomplete or holds
+        # other versions (a previous image's, say) fails --no-download and falls through to the
+        # download. A named .deb would be installed whatever its version.
         apt_get() {
           local limit="$1"
           shift
           sudo DEBIAN_FRONTEND=noninteractive timeout -k 15 "${limit}" apt-get -q -y \
             -o Dir::Cache::archives="${debs}" -o APT::Install-Recommends="${RECOMMENDS}" "$@"
+        }
+        # An install that dpkg started (one the time limit killed, say) leaves it half-configured.
+        repair_dpkg() {
+          sudo DEBIAN_FRONTEND=noninteractive timeout -k 10 60 dpkg --configure -a || true
+        }
+        # The mirror calls share one budget: a slow mirror may need most of it for one download
+        # (66 MB took over 4 minutes once), while the image's 15 s apt timeout catches a dead
+        # connection.
+        net_deadline=$((SECONDS + 480))
+        net_apt() {
+          local left=$((net_deadline - SECONDS))
+          if [ "${left}" -lt 5 ]; then
+            echo "::error::Fetching ${PACKAGES} from the Ubuntu mirror took over 8 minutes"
+            return 1
+          fi
+          apt_get "${left}" "$@"
+        }
+        # Refreshes the package lists at most once. A failing third-party source must not stop
+        # what follows; the install or download after it reports real failures.
+        refreshed=false
+        refresh_lists() {
+          if [ "${refreshed}" = false ]; then
+            refreshed=true
+            net_apt update || true
+          fi
         }
 
         # No hash check: apt matches a cached deb by name and size only, but only someone able to
@@ -110,9 +135,17 @@ runs:
             echo "Installed ${PACKAGES} from cache entry ${RESTORED_KEY}"
             exit 0
           fi
+          repair_dpkg
+          # The seed saves debs resolved against refreshed lists when the image's lists name a
+          # version the mirror no longer has (Ubuntu replaced it after the image was built). Those
+          # debs install once this job's lists are refreshed too, which only fetches the lists.
+          refresh_lists
+          if apt_get 180 install --no-download "${package_list[@]}"; then
+            echo "Installed ${PACKAGES} from cache entry ${RESTORED_KEY} after refreshing the package lists"
+            exit 0
+          fi
           echo "::warning::Cached packages from ${RESTORED_KEY} did not install; downloading from the mirror instead"
-          # An install that dpkg started (one the time limit killed, say) leaves it half-configured.
-          sudo DEBIAN_FRONTEND=noninteractive timeout -k 10 60 dpkg --configure -a || true
+          repair_dpkg
         fi
 
         # A job that doesn't save keeps what it restored: the download reuses every deb whose name
@@ -122,29 +155,17 @@ runs:
           sudo rm -rf "${debs}"
         fi
         mkdir -p "${debs}/partial"
-        # The mirror calls share one budget: a slow mirror may need most of it for one download
-        # (66 MB took over 4 minutes once), while the image's 15 s apt timeout catches a dead
-        # connection.
-        net_deadline=$((SECONDS + 480))
-        net_apt() {
-          local left=$((net_deadline - SECONDS))
-          if [ "${left}" -lt 5 ]; then
-            echo "::error::Downloading ${PACKAGES} from the Ubuntu mirror took over 8 minutes"
-            return 1
-          fi
-          apt_get "${left}" "$@"
-        }
         download() {
           net_apt install --download-only "${package_list[@]}"
         }
         # Try the image's own package lists first: they are usually fresh enough, and refreshing
         # them is the step a congested mirror makes slow. Refresh only if that download fails;
         # the retry resumes the partial downloads.
-        refreshed=false
         if ! download; then
-          # A failing third-party source must not stop the retry; the download reports real failures.
-          net_apt update || true
-          refreshed=true
+          if [ "${refreshed}" = true ]; then
+            exit 1
+          fi
+          refresh_lists
           download
         fi
         apt_get 180 install --no-download "${package_list[@]}"
@@ -156,11 +177,14 @@ runs:
           exit 1
         fi
 
-        # Debs resolved against refreshed lists would never match the image's own lists in the
-        # jobs that restore them, and there is nothing to save when the image had every package.
+        # Debs resolved against refreshed lists are saved too: jobs that restore them refresh
+        # their own lists when the image's don't match (see above). Without this, one package the
+        # mirror replaced after the image was built would leave every job downloading until the
+        # next image. There is nothing to save when the image had every package.
         if [ "${refreshed}" = true ]; then
-          echo "::warning::The download needed apt-get update, so its debs may not match the image's package lists; not caching them"
-        elif compgen -G "${debs}/*.deb" > /dev/null; then
+          echo "The download needed apt-get update; restoring jobs will refresh their lists to match"
+        fi
+        if compgen -G "${debs}/*.deb" > /dev/null; then
           echo "saveable=true" >> "${GITHUB_OUTPUT}"
         fi
 

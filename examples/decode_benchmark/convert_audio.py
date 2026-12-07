@@ -118,8 +118,8 @@ def main() -> None:
         help="Clip duration in seconds (default: 10)"
     )
     parser.add_argument(
-        "-o", "--output-dir", default="src",
-        help="Output directory for headers (default: src)"
+        "-o", "--output-dir", default="main",
+        help="Output directory for headers (default: main)"
     )
 
     args = parser.parse_args()
