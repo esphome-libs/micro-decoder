@@ -32,7 +32,7 @@ jobs:
   ci-gate:
     name: CI gate
     runs-on: ubuntu-latest
-    # Long enough to wait out a full CI run (usually about 5 minutes, but the platformio job may run
+    # Long enough to wait out a full CI run (usually about 5 minutes, but the esp-idf job may run
     # up to 30) on a commit released before its CI finished; the step itself gives up after 40 minutes.
     timeout-minutes: 45
     # Reads workflow-run status and check-run conclusions via the API; no checkout, so contents is

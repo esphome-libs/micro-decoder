@@ -34,7 +34,7 @@ cd "$ROOT_DIR"
 # thousands of fetched codec sources, and a hand-kept -i list never keeps up
 # with every build directory name.
 #
-# decode_benchmark/src/main.cpp is skipped: it includes ~130k lines of
+# decode_benchmark/main/main.cpp is skipped: it includes ~130k lines of
 # embedded audio arrays (test_audio_*.h), which took ~2 minutes to tokenize
 # and still parse even with -i / --config-exclude. Every API it calls also
 # has a caller in tests/ or host_examples/, so unusedFunction loses nothing.
@@ -43,7 +43,7 @@ git ls-files --cached --others --exclude-standard -- \
     'host_examples/*.c' 'host_examples/*.cpp' \
     'tests/*.c' 'tests/*.cpp' \
     'examples/*.c' 'examples/*.cpp' \
-    ':!examples/decode_benchmark/src/main.cpp' |
+    ':!examples/decode_benchmark/main/main.cpp' |
 cppcheck \
     --file-list=- \
     --enable=warning,style,unusedFunction \

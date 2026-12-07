@@ -16,9 +16,6 @@ sdkconfig.old
 *.elf
 *.map
 
-# PlatformIO
-.pio/
-
 # CMake
 CMakeCache.txt
 CMakeFiles/

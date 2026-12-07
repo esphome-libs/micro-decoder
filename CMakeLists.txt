@@ -52,7 +52,7 @@ if(ESP_IDF_BUILD)
 
     # Same opt-in switch as the host build: off by default so a consumer building the component
     # from the registry only ever gets warnings, on in the pinned CI ESP build (see
-    # examples/decode_benchmark/platformio.ini) where the toolchain is fixed.
+    # .github/workflows/ci.yml's esp-idf job) where the toolchain is fixed.
     option(ENABLE_WERROR "Treat warnings as errors" OFF)
 
     # Collect sources
