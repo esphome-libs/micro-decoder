@@ -68,8 +68,8 @@ CHECK_ESP_ONLY = ["examples", "src/esp"]
 EXCLUDE_SEGMENTS = {"build", ".pio", "managed_components", "cmake-build"}
 # Skip these repo-relative directories entirely.
 EXCLUDE_DIRS = []
-# Skip files matching any of these basename regexes (generated data headers).
-EXCLUDE_BASENAMES = [r"^test_audio_.*\.h$"]
+# Skip files matching any of these basename regexes.
+EXCLUDE_BASENAMES = []
 
 # Headers the engine must not report (suffix regexes for --ignore-headers).
 # curl/easy.h and curl/multi.h are pulled in by <curl/curl.h>, libcurl's

@@ -28,11 +28,6 @@
 #include "freertos/task.h"
 #include "micro_decoder/decoder_source.h"
 #include "micro_decoder/types.h"
-#include "test_audio_flac.h"
-#include "test_audio_mp3.h"
-#include "test_audio_opus.h"
-#include "test_audio_vorbis.h"
-#include "test_audio_wav.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -41,20 +36,38 @@ using namespace micro_decoder;
 
 static constexpr const char* TAG = "DECODE_BENCH";
 
+// The clips, linked into flash by EMBED_FILES in main/CMakeLists.txt
+extern const uint8_t clip_flac_start[] asm("_binary_clip_flac_start");
+extern const uint8_t clip_flac_end[] asm("_binary_clip_flac_end");
+extern const uint8_t clip_mp3_start[] asm("_binary_clip_mp3_start");
+extern const uint8_t clip_mp3_end[] asm("_binary_clip_mp3_end");
+extern const uint8_t clip_opus_start[] asm("_binary_clip_opus_start");
+extern const uint8_t clip_opus_end[] asm("_binary_clip_opus_end");
+extern const uint8_t clip_vorbis_start[] asm("_binary_clip_ogg_start");
+extern const uint8_t clip_vorbis_end[] asm("_binary_clip_ogg_end");
+extern const uint8_t clip_wav_start[] asm("_binary_clip_wav_start");
+extern const uint8_t clip_wav_end[] asm("_binary_clip_wav_end");
+
 // Audio clip descriptor
 struct AudioClip {
     const char* name;
-    const uint8_t* data;
-    size_t len;
+    const uint8_t* start;
+    const uint8_t* end;
     AudioFileType type;
 };
 
-static constexpr AudioClip AUDIO_CLIPS[] = {
-    {"FLAC", test_audio_flac_data, test_audio_flac_data_len, AudioFileType::FLAC},
-    {"MP3", test_audio_mp3_data, test_audio_mp3_data_len, AudioFileType::MP3},
-    {"OPUS", test_audio_opus_data, test_audio_opus_data_len, AudioFileType::OPUS},
-    {"VORBIS", test_audio_vorbis_data, test_audio_vorbis_data_len, AudioFileType::VORBIS},
-    {"WAV", test_audio_wav_data, test_audio_wav_data_len, AudioFileType::WAV},
+// The clip's size from its start and end symbols. They are separate objects to the compiler, so
+// subtracting the pointers would be undefined; the addresses' difference is not.
+static size_t clip_size(const AudioClip& clip) {
+    return reinterpret_cast<uintptr_t>(clip.end) - reinterpret_cast<uintptr_t>(clip.start);
+}
+
+static const AudioClip AUDIO_CLIPS[] = {
+    {"FLAC", clip_flac_start, clip_flac_end, AudioFileType::FLAC},
+    {"MP3", clip_mp3_start, clip_mp3_end, AudioFileType::MP3},
+    {"OPUS", clip_opus_start, clip_opus_end, AudioFileType::OPUS},
+    {"VORBIS", clip_vorbis_start, clip_vorbis_end, AudioFileType::VORBIS},
+    {"WAV", clip_wav_start, clip_wav_end, AudioFileType::WAV},
 };
 static constexpr int NUM_CLIPS = static_cast<int>(sizeof(AUDIO_CLIPS) / sizeof(AUDIO_CLIPS[0]));
 
@@ -102,7 +115,7 @@ static void decode_clip(const AudioClip& clip, NullSink& sink) {
 
     int64_t start_us = esp_timer_get_time();
 
-    bool started = decoder.play_buffer(clip.data, clip.len, clip.type);
+    bool started = decoder.play_buffer(clip.start, clip_size(clip), clip.type);
     if (!started) {
         ESP_LOGE(TAG, "  Failed to start %s playback", clip.name);
         return;
@@ -136,7 +149,7 @@ static void decode_clip(const AudioClip& clip, NullSink& sink) {
 
     double rtf = (audio_duration_s > 0.0) ? (elapsed_ms / 1000.0) / audio_duration_s : 0.0;
 
-    printf("  %-5s  %7zu bytes  %8.1f ms  %5.2f s audio  RTF %.4f\n", clip.name, clip.len,
+    printf("  %-5s  %7zu bytes  %8.1f ms  %5.2f s audio  RTF %.4f\n", clip.name, clip_size(clip),
            elapsed_ms, audio_duration_s, rtf);
 }
 
