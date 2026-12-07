@@ -152,6 +152,9 @@ private:
     // Format-specific decode steps
 #ifdef MICRO_DECODER_CODEC_FLAC
     /// @brief Decodes one iteration of FLAC data
+    ///
+    /// With len 0 it outputs any samples of an already decoded frame that are still pending,
+    /// consuming no input, and returns IDLE once there are none.
     FileDecoderState decode_flac(const uint8_t* data, size_t len, size_t& bytes_consumed);
 #endif
 #ifdef MICRO_DECODER_CODEC_MP3
@@ -230,6 +233,9 @@ private:
     // ========================================
     bool allocation_ok_{false};
     bool end_of_file_{false};
+    // FLAC only: the codec may still hold samples of a decoded frame; cleared when a call with
+    // no input outputs nothing
+    bool flac_output_may_be_pending_{false};
     bool stream_info_sent_{false};
 };
 
