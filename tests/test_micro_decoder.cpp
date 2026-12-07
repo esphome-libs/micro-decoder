@@ -185,6 +185,98 @@ static std::vector<uint8_t> make_wav(uint8_t channels, uint32_t sample_rate, siz
 }
 
 // ============================================================================
+// FLAC synthesis
+//
+// A native FLAC stream of VERBATIM subframes: the samples are stored uncompressed,
+// so the stream decodes to exactly make_pcm()'s bytes.
+// ============================================================================
+
+static void push_u16be(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+}
+
+// Frame header CRC-8, polynomial x^8 + x^2 + x + 1
+static uint8_t flac_crc8(const uint8_t* data, size_t len) {
+    uint8_t crc = 0;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = static_cast<uint8_t>((crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1));
+        }
+    }
+    return crc;
+}
+
+// Whole-frame CRC-16, polynomial x^16 + x^15 + x^2 + 1
+static uint16_t flac_crc16(const uint8_t* data, size_t len) {
+    uint16_t crc = 0;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= static_cast<uint16_t>(data[i] << 8);
+        for (int bit = 0; bit < 8; bit++) {
+            crc = static_cast<uint16_t>((crc & 0x8000) ? ((crc << 1) ^ 0x8005) : (crc << 1));
+        }
+    }
+    return crc;
+}
+
+// 16-bit 44.1 kHz FLAC of `frames` sample frames, `block_size` per FLAC frame (the last one
+// shorter). The frame number is written as a single UTF-8 byte, so frames / block_size must
+// stay under 128.
+static std::vector<uint8_t> make_flac(uint8_t channels, size_t frames, uint16_t block_size,
+                                      std::vector<uint8_t>* payload_out = nullptr) {
+    std::vector<uint8_t> payload = make_pcm(channels, frames);
+
+    std::vector<uint8_t> flac = {'f', 'L', 'a', 'C'};
+
+    // STREAMINFO, the last (and only) metadata block
+    flac.insert(flac.end(), {0x80, 0x00, 0x00, 34});
+    push_u16be(flac, block_size);   // min block size
+    push_u16be(flac, block_size);   // max block size
+    flac.insert(flac.end(), 6, 0);  // min and max frame size: unknown
+    constexpr uint64_t SAMPLE_RATE = 44100;
+    // 20-bit sample rate, 3-bit channels - 1, 5-bit bits per sample - 1, 36-bit total samples
+    const uint64_t packed = (SAMPLE_RATE << 44) | (static_cast<uint64_t>(channels - 1) << 41) |
+                            (static_cast<uint64_t>(16 - 1) << 36) | static_cast<uint64_t>(frames);
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        flac.push_back(static_cast<uint8_t>(packed >> shift));
+    }
+    flac.insert(flac.end(), 16, 0);  // MD5 signature: unset
+
+    size_t frame_number = 0;
+    for (size_t first = 0; first < frames; first += block_size, frame_number++) {
+        const size_t count = std::min<size_t>(block_size, frames - first);
+        const size_t start = flac.size();
+
+        flac.push_back(0xFF);  // sync code
+        flac.push_back(0xF8);  // sync code, fixed block size
+        flac.push_back(0x79);  // block size in a 16-bit field after the frame number; 44.1 kHz
+        // Independent channels, 16 bits per sample
+        flac.push_back(static_cast<uint8_t>(((channels - 1) << 4) | 0x08));
+        flac.push_back(static_cast<uint8_t>(frame_number));
+        push_u16be(flac, static_cast<uint16_t>(count - 1));
+        flac.push_back(flac_crc8(&flac[start], flac.size() - start));
+
+        for (uint8_t ch = 0; ch < channels; ch++) {
+            flac.push_back(0x02);  // VERBATIM subframe, no wasted bits
+            for (size_t i = 0; i < count; i++) {
+                // The payload is interleaved little-endian; FLAC stores big-endian
+                const size_t at = ((first + i) * channels + ch) * 2;
+                flac.push_back(payload[at + 1]);
+                flac.push_back(payload[at]);
+            }
+        }
+        // Every subframe is byte-aligned, so no padding precedes the CRC
+        push_u16be(flac, flac_crc16(&flac[start], flac.size() - start));
+    }
+
+    if (payload_out != nullptr) {
+        *payload_out = std::move(payload);
+    }
+    return flac;
+}
+
+// ============================================================================
 // Ogg synthesis
 // ============================================================================
 
@@ -1732,6 +1824,52 @@ static bool check_play_url_stream(const char* content_type) {
 
 static bool test_play_url_stream() {
     return check_play_url_stream("audio/wav") && check_play_url_stream("audio/vnd.wave; codec=1");
+}
+
+static bool check_flac_round_trip(uint8_t channels, size_t frames, bool url, size_t chunk_size) {
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> flac = make_flac(channels, frames, 4096, &payload);
+
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+    TestHttpServer server;
+    if (url) {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/flac";
+        resp.body = flac;
+        resp.chunk_size = chunk_size;
+        CHECK(server.start(resp));
+        CHECK(src.play_url(server.url("/stream")));
+    } else {
+        CHECK(src.play_buffer(flac.data(), flac.size(), AudioFileType::FLAC));
+    }
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(src.state() == DecoderState::IDLE);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == AudioStreamInfo(16, channels, 44100));
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), payload.size());
+    CHECK(pcm == payload);
+
+    src.stop();
+    if (url) {
+        server.stop();
+    }
+    return true;
+}
+
+static bool test_flac_round_trip() {
+    // FLAC through both paths, PCM bit-exact, ending in a frame shorter than the block size.
+    // The odd HTTP chunk sizes leave the ring buffer empty mid-frame, so the decoder runs
+    // out of input partway through frames and must pick them up where it left off.
+    return check_flac_round_trip(2, 10000, false, 0) &&   // const buffer, stereo
+           check_flac_round_trip(1, 5000, false, 0) &&    // const buffer, mono
+           check_flac_round_trip(2, 10000, true, 777) &&  // HTTP, stereo
+           check_flac_round_trip(1, 5000, true, 13);      // HTTP, mono, tiny chunks
 }
 
 static bool test_play_url_small_ring_buffer() {
@@ -3313,6 +3451,7 @@ static const TestCase TESTS[] = {
     {"play_buffer_failure_and_reuse", test_play_buffer_failure_and_reuse},
     {"destructor_while_playing", test_destructor_while_playing},
     {"play_url_stream", test_play_url_stream},
+    {"flac_round_trip", test_flac_round_trip},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},

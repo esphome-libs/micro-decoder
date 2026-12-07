@@ -103,6 +103,7 @@ set(DECODER_TESTS
     play_buffer_failure_and_reuse
     destructor_while_playing
     play_url_stream
+    flac_round_trip
     play_url_small_ring_buffer
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback
