@@ -249,6 +249,18 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
                     break;
             }
 
+            // A codec that reports consuming more than it was given would push the input
+            // cursor past the end. micro-flac before 0.3.0 does this after some frame header
+            // errors, reporting the previous frame's length.
+            if (bytes_consumed > input_len) {
+                // %lu: newlib-nano's printf on ESP-IDF may not support %zu
+                MD_LOGE(TAG, "Codec consumed %lu bytes of %lu",
+                        static_cast<unsigned long>(bytes_consumed),
+                        static_cast<unsigned long>(input_len));
+                this->release_acquired();
+                return AudioDecoderState::FAILED;
+            }
+
             // Advance the input source
             if (this->source_mode_ == SourceMode::RING_BUFFER) {
                 this->acquired_data_ += bytes_consumed;
@@ -369,6 +381,9 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
             case micro_flac::FLAC_DECODER_ERROR_BAD_SAMPLE_RATE:
             case micro_flac::FLAC_DECODER_ERROR_BLOCK_SIZE_NOT_DIVISIBLE_RICE:
             case micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH:
+            // Only micro-flac before 0.4.0 returns this: a frame header whose format
+            // differs from STREAMINFO's, most likely a damaged one since CRCs aren't checked
+            case micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH:
             case micro_flac::FLAC_DECODER_ERROR_RESERVED_CHANNEL_ASSIGNMENT:
             case micro_flac::FLAC_DECODER_ERROR_RESERVED_RESIDUAL_CODING_METHOD:
             case micro_flac::FLAC_DECODER_ERROR_RESERVED_SUBFRAME_TYPE:
