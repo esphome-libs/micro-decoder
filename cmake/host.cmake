@@ -86,7 +86,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_flac
             GIT_REPOSITORY https://github.com/esphome-libs/micro-flac.git
-            GIT_TAG        v0.1.1
+            GIT_TAG        v0.4.0
             GIT_SUBMODULES "lib/micro-ogg-demuxer"
         )
         FetchContent_MakeAvailable(micro_flac)
@@ -98,7 +98,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_mp3
             GIT_REPOSITORY https://github.com/esphome-libs/micro-mp3.git
-            GIT_TAG        v0.1.0
+            GIT_TAG        v0.5.1
             GIT_SHALLOW    TRUE
         )
         FetchContent_MakeAvailable(micro_mp3)
@@ -111,7 +111,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_opus
             GIT_REPOSITORY https://github.com/esphome-libs/micro-opus.git
-            GIT_TAG        v0.3.5
+            GIT_TAG        v0.5.1
             GIT_SUBMODULES "lib/opus" "lib/micro-ogg-demuxer"
         )
         FetchContent_MakeAvailable(micro_opus)
@@ -136,7 +136,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_wav
             GIT_REPOSITORY https://github.com/esphome-libs/micro-wav.git
-            GIT_TAG        v0.1.0
+            GIT_TAG        v0.2.2
             GIT_SHALLOW    TRUE
         )
         FetchContent_MakeAvailable(micro_wav)
