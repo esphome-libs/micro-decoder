@@ -18,9 +18,7 @@ dependencies:
     rules:
       - if: "$CONFIG{MICRO_DECODER_CODEC_MP3} == True"
   esphome/micro-opus:
-    # micro-opus 0.5.0 leaves the end of a packet larger than the output buffer pending, and
-    # the decoder doesn't drain it yet
-    version: ">=0.4.1,<0.5.0"
+    version: ">=0.4.1"
     rules:
       - if: "$CONFIG{MICRO_DECODER_CODEC_OPUS} == True"
   esphome/micro-vorbis:

@@ -62,6 +62,27 @@ foreach(codec_target IN ITEMS micro_flac micro_mp3 micro_opus micro_vorbis micro
         target_link_libraries(test_micro_decoder PRIVATE ${codec_target})
     endif()
 endforeach()
+# micro-mp3 left-shifts negative samples while dequantizing (pvmp3_dequantize_sample.cpp),
+# undefined before C++20 though every compiler shifts the two's complement bits. The
+# sanitizer build aborts on it with the first real MP3, so leave that one check out there.
+if(ENABLE_SANITIZERS AND TARGET micro_mp3)
+    target_compile_options(micro_mp3 PRIVATE -fno-sanitize=shift-base)
+endif()
+# Codec behaviour only the newer releases have, for the tests that need it. CI also builds
+# against the oldest releases idf_component.yml allows (see cmake/host.cmake).
+string(REGEX REPLACE "^v" "" md_flac_version "${MICRO_DECODER_FLAC_TAG}")
+string(REGEX REPLACE "^v" "" md_opus_version "${MICRO_DECODER_OPUS_TAG}")
+if(md_flac_version VERSION_GREATER_EQUAL 0.4.0)
+    # Streams with no STREAMINFO; holds a frame back at HEADER_READY
+    target_compile_definitions(test_micro_decoder PRIVATE MD_TEST_FLAC_NO_STREAMINFO=1)
+endif()
+if(md_opus_version VERSION_GREATER_EQUAL 0.5.0)
+    # Outputs a packet larger than the output buffer over several calls
+    target_compile_definitions(test_micro_decoder PRIVATE MD_TEST_OPUS_SPLITS_PACKETS=1)
+endif()
+# Encoded clips the codec tests decode: the decode benchmark's, so they aren't stored twice
+target_compile_definitions(test_micro_decoder PRIVATE
+    MD_TEST_CLIPS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../examples/decode_benchmark/main")
 target_compile_options(test_micro_decoder PRIVATE
     -Wall
     -Wextra
@@ -116,6 +137,8 @@ set(DECODER_TESTS
     flac_recovers_after_corrupt_frame
     flac_corrupt_tail
     wav_tiny_transfer_buffer
+    mp3_clip
+    opus_clip
     play_url_small_ring_buffer
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback

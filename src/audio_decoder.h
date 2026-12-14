@@ -152,9 +152,6 @@ private:
     // Format-specific decode steps
 #ifdef MICRO_DECODER_CODEC_FLAC
     /// @brief Decodes one iteration of FLAC data
-    ///
-    /// With len 0 it outputs any samples of an already decoded frame that are still pending,
-    /// consuming no input, and returns IDLE once there are none.
     FileDecoderState decode_flac(const uint8_t* data, size_t len, size_t& bytes_consumed);
 #endif
 #ifdef MICRO_DECODER_CODEC_MP3
@@ -173,6 +170,15 @@ private:
     /// @brief Decodes one iteration of WAV data
     FileDecoderState decode_wav(const uint8_t* data, size_t len, size_t& bytes_consumed);
 #endif
+
+    /// @brief Whether a call with no input should be made now to output what the codec holds
+    /// @param stop_gracefully True when no more input is coming (decode()'s argument).
+    bool drain_ready(bool stop_gracefully) const;
+
+    /// @brief Runs one decode step of the active codec
+    ///
+    /// With len 0 the codec only outputs what it still holds of a frame it has already read.
+    FileDecoderState decode_codec(const uint8_t* data, size_t len, size_t& bytes_consumed);
 
     /// @brief Transfers output PCM data to the listener
     void flush_output(DecoderListener* listener, uint32_t timeout_ms);
@@ -233,9 +239,12 @@ private:
     // ========================================
     bool allocation_ok_{false};
     bool end_of_file_{false};
-    // FLAC only: the codec may still hold samples of a decoded frame; cleared when a call with
-    // no input outputs nothing
-    bool flac_output_may_be_pending_{false};
+    // FLAC, MP3 and Opus: the codec may still hold output that a call with no input emits.
+    // Cleared before each codec call; set again when it outputs samples or reads a stream
+    // header, or when micro-mp3 buffers input it can't decode yet. A codec holding output
+    // emits it before reading more input, so otherwise a call that outputs nothing leaves
+    // nothing behind.
+    bool output_may_be_pending_{false};
     bool stream_info_sent_{false};
 };
 
