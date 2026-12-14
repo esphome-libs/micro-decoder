@@ -283,8 +283,10 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
 // Codec dispatch
 // ============================================================================
 
-AudioDecoder::FileDecoderState AudioDecoder::decode_codec(const uint8_t* data, size_t len,
-                                                          size_t& bytes_consumed) {
+AudioDecoder::FileDecoderState AudioDecoder::decode_codec(
+    const uint8_t* data, size_t len,
+    // cppcheck-suppress constParameterReference  // written by every codec; unused with none
+    size_t& bytes_consumed) {
     switch (this->file_type_) {
 #ifdef MICRO_DECODER_CODEC_FLAC
         case AudioFileType::FLAC:
