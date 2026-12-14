@@ -115,6 +115,7 @@ set(DECODER_TESTS
     flac_header_error_fails_at_once
     flac_recovers_after_corrupt_frame
     flac_corrupt_tail
+    wav_tiny_transfer_buffer
     play_url_small_ring_buffer
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback

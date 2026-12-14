@@ -1939,6 +1939,57 @@ static bool test_flac_corrupt_tail() {
     return true;
 }
 
+static bool check_wav_tiny_transfer_buffer(uint8_t channels, bool url) {
+    // A transfer buffer smaller than one WAV frame: micro-wav (>= 0.2.1) outputs whole frames
+    // only and returns WAV_DECODER_WARNING_OUTPUT_TOO_SMALL for less, so the decoder must
+    // grow the buffer before the first call
+    DecoderConfig config;
+    config.transfer_buffer_size = 16;
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wav = make_wav(channels, 16000, 3001, &payload);
+
+    CaptureListener listener;
+    // Takes part of a frame at a time, so the output buffer's free space never lands on a
+    // frame boundary
+    listener.max_consume = 333;
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    TestHttpServer server;
+    if (url) {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/wav";
+        resp.body = wav;
+        resp.chunk_size = 777;  // splits frames across ring buffer reads
+        CHECK(server.start(resp));
+        CHECK(src.play_url(server.url("/stream")));
+    } else {
+        CHECK(src.play_buffer(wav.data(), wav.size(), AudioFileType::WAV));
+    }
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == AudioStreamInfo(16, channels, 16000));
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), payload.size());
+    CHECK(pcm == payload);
+
+    src.stop();
+    if (url) {
+        server.stop();
+    }
+    return true;
+}
+
+static bool test_wav_tiny_transfer_buffer() {
+    // 3 channels: 6-byte frames, which don't divide the buffer. 32 channels: micro-wav's
+    // largest, 64-byte frames at 16 bits.
+    return check_wav_tiny_transfer_buffer(3, false) && check_wav_tiny_transfer_buffer(3, true) &&
+           check_wav_tiny_transfer_buffer(32, false) && check_wav_tiny_transfer_buffer(32, true);
+}
+
 static bool test_play_url_small_ring_buffer() {
     // A ring buffer far smaller than the stream, with a slow listener, keeps the ring
     // full and makes the reader's reads land on every wrap alignment: the HTTP client
@@ -3522,6 +3573,7 @@ static const TestCase TESTS[] = {
     {"flac_header_error_fails_at_once", test_flac_header_error_fails_at_once},
     {"flac_recovers_after_corrupt_frame", test_flac_recovers_after_corrupt_frame},
     {"flac_corrupt_tail", test_flac_corrupt_tail},
+    {"wav_tiny_transfer_buffer", test_wav_tiny_transfer_buffer},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},

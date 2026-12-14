@@ -139,9 +139,25 @@ jobs:
         run: cmake --build build --parallel
 
   test:
-    name: Test
+    name: Test (${{ matrix.codecs }} codecs)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # cmake/host.cmake's defaults: the latest codec releases
+          - codecs: latest
+            tags: ""
+          # The oldest releases idf_component.yml allows, in step with its minimums. They are
+          # the releases ESPHome pinned when they were set, so a change that only works with the
+          # newer codecs fails here.
+          - codecs: oldest
+            tags: >-
+              -DMICRO_DECODER_FLAC_TAG=v0.3.2
+              -DMICRO_DECODER_MP3_TAG=v0.4.0
+              -DMICRO_DECODER_OPUS_TAG=v0.4.1
+              -DMICRO_DECODER_WAV_TAG=v0.2.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -154,10 +170,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/build/_deps
-          key: fetchcontent-tests-${{ hashFiles('cmake/host.cmake') }}
+          key: fetchcontent-tests-${{ matrix.codecs }}-${{ hashFiles('cmake/host.cmake') }}
 
       - name: Configure unit tests with sanitizers
-        run: cmake -B tests/build -DENABLE_SANITIZERS=ON -DENABLE_WERROR=ON tests
+        run: cmake -B tests/build -DENABLE_SANITIZERS=ON -DENABLE_WERROR=ON ${{ matrix.tags }} tests
 
       - name: Build unit tests
         run: cmake --build tests/build --parallel
