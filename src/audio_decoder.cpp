@@ -467,7 +467,13 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
         const AudioStreamInfo info(this->mp3_decoder_->get_bit_depth(),
                                    this->mp3_decoder_->get_channels(),
                                    this->mp3_decoder_->get_sample_rate());
-        if (!this->stream_info_.has_value() || info != this->stream_info_.value()) {
+        if (!this->stream_info_sent_ && this->output_buffer_.available() == 0) {
+            // Nothing has reached the listener yet, so it can still take the new format. A
+            // stream joined mid-frame can start with junk that micro-mp3 accepts as a Layer III
+            // header (it doesn't confirm those); when that false frame fails to decode, the real
+            // stream's first header reports a change from a format nobody heard.
+            this->stream_info_ = info;
+        } else if (!this->stream_info_.has_value() || info != this->stream_info_.value()) {
             MD_LOGE(TAG, "MP3 stream format changed mid-stream: %u Hz, %u channels",
                     static_cast<unsigned>(info.get_sample_rate()),
                     static_cast<unsigned>(info.get_channels()));

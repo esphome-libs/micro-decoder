@@ -149,6 +149,7 @@ set(DECODER_TESTS
     mp3_clip
     opus_clip
     mp3_format_change_fails
+    mp3_false_sync_takes_real_format
     mp3_layer_switch_continues
     mp3_input_pause_keeps_layer3
     play_url_small_ring_buffer

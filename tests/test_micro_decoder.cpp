@@ -2190,6 +2190,24 @@ static bool test_mp3_format_change_fails() {
            check_mp3_stream(channel_change, true, 13, true, info, FIRST_PART);
 }
 
+static bool test_mp3_false_sync_takes_real_format() {
+    // A stream joined mid-frame can start with junk that micro-mp3 accepts as a Layer III header,
+    // since it doesn't confirm those. Here that false header says 48 kHz and its frame fails to
+    // decode; the real stream that follows is 44.1 kHz. Nothing has reached the listener when
+    // the real header reports the change, so the stream must play in the real format rather
+    // than fail.
+    std::vector<uint8_t> mp3 = {0xFF, 0xFB, 0x94, 0x00};  // 48 kHz, 128 kbps: a 384-byte frame
+    mp3.insert(mp3.end(), 384 - 4, 0x5A);                // side info that doesn't decode
+    constexpr size_t FRAMES = 8;
+    append_mp3_frames(mp3, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
+
+    const AudioStreamInfo info(16, 2, 44100);
+    const size_t all = FRAMES * 1152 * 2 * 2;
+    return check_mp3_stream(mp3, false, 0, false, info, all) &&
+           check_mp3_stream(mp3, true, 13, false, info, all) &&
+           check_mp3_stream(mp3, true, 417, false, info, all);
+}
+
 #ifdef MD_TEST_MP3_LAYER12
 /// @brief Decodes an MP3 stream from a ring buffer whose input pauses after pause_at bytes
 ///
@@ -3946,6 +3964,7 @@ static const TestCase TESTS[] = {
     {"mp3_clip", test_mp3_clip},
     {"opus_clip", test_opus_clip},
     {"mp3_format_change_fails", test_mp3_format_change_fails},
+    {"mp3_false_sync_takes_real_format", test_mp3_false_sync_takes_real_format},
     {"mp3_layer_switch_continues", test_mp3_layer_switch_continues},
     {"mp3_input_pause_keeps_layer3", test_mp3_input_pause_keeps_layer3},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
