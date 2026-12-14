@@ -2091,7 +2091,11 @@ static bool test_opus_clip() {
            // drains it after the input runs out. (Older releases drop the first packet that
            // doesn't fit, and the decoder grows the buffer.)
            && check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, false) &&
-           check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, true)
+           check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, true) &&
+           // Less than one frame: micro-opus reports it before the first audio packet, when it
+           // can't yet say how much it needs, and the decoder must grow to one frame rather
+           // than call it again forever
+           check_clip(opus, reference, AudioFileType::OPUS, type, info, 1, false)
 #endif
         ;
 }

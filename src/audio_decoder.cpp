@@ -16,6 +16,7 @@
 
 #include "platform/logging.h"
 
+#include <algorithm>
 #include <cinttypes>
 
 namespace micro_decoder {
@@ -492,10 +493,16 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_opus(const uint8_t* data, si
             this->output_may_be_pending_ = true;
         }
     } else if (result == micro_opus::OGG_OPUS_OUTPUT_BUFFER_TOO_SMALL) {
-        // The packet that returned this is dropped. micro-opus (>= 0.5.0) returns it only for
-        // multistream (more than 2 channels), which needs a whole packet's room; mono and
-        // stereo output a packet that doesn't fit over several calls instead.
-        this->free_buffer_required_ = this->opus_decoder_->get_required_output_buffer_size();
+        // micro-opus (>= 0.5.0) returns this for a buffer smaller than one frame, before it
+        // reads any audio, and for multistream (more than 2 channels), which needs room for
+        // the whole packet and drops the packet that returned it. Mono and stereo otherwise
+        // output a packet that doesn't fit over several calls. Before the first audio packet
+        // the required size is still 0, so grow to at least one frame, or the next call
+        // returns this again without end.
+        const size_t frame_bytes =
+            static_cast<size_t>(this->opus_decoder_->get_channels()) * sizeof(int16_t);
+        this->free_buffer_required_ =
+            std::max(this->opus_decoder_->get_required_output_buffer_size(), frame_bytes);
         if (this->output_buffer_.capacity() < this->free_buffer_required_) {
             if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
                 return FileDecoderState::FAILED;
