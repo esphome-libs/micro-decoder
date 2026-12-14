@@ -2058,6 +2058,32 @@ static std::vector<uint8_t> reference_opus(const std::vector<uint8_t>& ogg) {
     return pcm;
 }
 
+// Interleaved 16-bit PCM of an Ogg Vorbis stream, or empty on any error. Each call gets room for
+// a whole packet (max_output_bytes()), so nothing is ever left pending.
+static std::vector<uint8_t> reference_vorbis(const std::vector<uint8_t>& ogg) {
+    micro_vorbis::OggVorbisDecoder decoder;
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> pcm;
+    size_t pos = 0;
+    while (pos < ogg.size()) {
+        size_t consumed = 0;
+        size_t bytes = 0;
+        micro_vorbis::OggVorbisResult result =
+            decoder.decode(ogg.data() + pos, ogg.size() - pos, out.empty() ? nullptr : out.data(),
+                           out.size(), consumed, bytes);
+        pos += consumed;
+        if (result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
+            out.resize(decoder.get_pcm_format().max_output_bytes());
+        } else if (result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
+            break;
+        } else if (result < 0) {
+            return {};
+        }
+        pcm.insert(pcm.end(), out.begin(), out.begin() + static_cast<ptrdiff_t>(bytes));
+    }
+    return pcm;
+}
+
 // Plays an encoded clip through play_buffer() or play_url() and checks the PCM against the
 // reference decode
 static bool check_clip(const std::vector<uint8_t>& encoded, const std::vector<uint8_t>& reference,
@@ -2167,6 +2193,23 @@ static bool check_mp3_stream(const std::vector<uint8_t>& mp3, bool url, size_t c
         server.stop();
     }
     return true;
+}
+
+static bool test_vorbis_clip() {
+    // micro-vorbis (>= 0.2.0) outputs a packet larger than the output buffer over several
+    // calls, so the decoder keeps its transfer buffer instead of growing it to a whole packet.
+    // The clip is mono: a long block's 1024 samples are 2048 bytes, and a 500-byte transfer
+    // buffer splits most packets, the last one included, which needs the drain.
+    std::vector<uint8_t> vorbis = read_clip("clip.ogg");
+    std::vector<uint8_t> reference = reference_vorbis(vorbis);
+    const AudioStreamInfo info(16, 1, 48000);
+    const char* type = "audio/ogg";
+    return check_clip(vorbis, reference, AudioFileType::VORBIS, type, info, 8192, false) &&
+           check_clip(vorbis, reference, AudioFileType::VORBIS, type, info, 8192, true) &&
+           check_clip(vorbis, reference, AudioFileType::VORBIS, type, info, 500, false) &&
+           check_clip(vorbis, reference, AudioFileType::VORBIS, type, info, 500, true) &&
+           // Less than one frame: grown to one at STREAM_INFO_READY
+           check_clip(vorbis, reference, AudioFileType::VORBIS, type, info, 1, false);
 }
 
 static bool test_mp3_format_change_fails() {
@@ -3963,6 +4006,7 @@ static const TestCase TESTS[] = {
     {"wav_tiny_transfer_buffer", test_wav_tiny_transfer_buffer},
     {"mp3_clip", test_mp3_clip},
     {"opus_clip", test_opus_clip},
+    {"vorbis_clip", test_vorbis_clip},
     {"mp3_format_change_fails", test_mp3_format_change_fails},
     {"mp3_false_sync_takes_real_format", test_mp3_false_sync_takes_real_format},
     {"mp3_layer_switch_continues", test_mp3_layer_switch_continues},

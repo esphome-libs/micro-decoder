@@ -148,6 +148,7 @@ set(DECODER_TESTS
     wav_tiny_transfer_buffer
     mp3_clip
     opus_clip
+    vorbis_clip
     mp3_format_change_fails
     mp3_false_sync_takes_real_format
     mp3_layer_switch_continues

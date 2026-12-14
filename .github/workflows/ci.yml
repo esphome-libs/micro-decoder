@@ -157,6 +157,7 @@ jobs:
               -DMICRO_DECODER_FLAC_TAG=v0.3.2
               -DMICRO_DECODER_MP3_TAG=v0.4.0
               -DMICRO_DECODER_OPUS_TAG=v0.4.1
+              -DMICRO_DECODER_VORBIS_TAG=v0.2.1
               -DMICRO_DECODER_WAV_TAG=v0.2.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -86,6 +86,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
     set(MICRO_DECODER_FLAC_TAG v0.4.0 CACHE STRING "micro-flac release tag to build against")
     set(MICRO_DECODER_MP3_TAG  v0.5.1 CACHE STRING "micro-mp3 release tag to build against")
     set(MICRO_DECODER_OPUS_TAG v0.5.1 CACHE STRING "micro-opus release tag to build against")
+    set(MICRO_DECODER_VORBIS_TAG v0.2.1 CACHE STRING "micro-vorbis release tag to build against")
     set(MICRO_DECODER_WAV_TAG  v0.2.2 CACHE STRING "micro-wav release tag to build against")
 
     # micro-flac
@@ -132,7 +133,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_vorbis
             GIT_REPOSITORY https://github.com/esphome-libs/micro-vorbis.git
-            GIT_TAG        v0.1.0
+            GIT_TAG        ${MICRO_DECODER_VORBIS_TAG}
             GIT_SUBMODULES "lib/micro-ogg-demuxer"
         )
         FetchContent_MakeAvailable(micro_vorbis)
