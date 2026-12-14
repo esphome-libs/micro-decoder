@@ -2193,7 +2193,8 @@ static bool test_mp3_format_change_fails() {
 static bool test_mp3_layer_switch_continues() {
     // A switch from Layer III to Layer II at the same rate and channel count changes nothing
     // the listener hears, so the stream plays on. micro-mp3 holds the first Layer II frame back
-    // when it reports the change; it must still come out, last frames included.
+    // when it reports the change; it must still come out, last frames included. A stream of a
+    // single Layer II frame must come out too.
 #ifdef MD_TEST_MP3_LAYER12
     constexpr size_t FRAMES = 8;
     std::vector<uint8_t> mp3;
@@ -2202,9 +2203,18 @@ static bool test_mp3_layer_switch_continues() {
 
     const AudioStreamInfo info(16, 2, 44100);
     const size_t all = 2 * FRAMES * 1152 * 2 * 2;
+
+    // A stream of one Layer II frame: no header follows to confirm it, so micro-mp3 releases
+    // it only to a call with no input after everything was consumed without output
+    std::vector<uint8_t> one_frame;
+    append_mp3_frames(one_frame, Mp3Frame::MPEG1_LAYER2, true, 1);
+    const size_t one_frame_pcm = static_cast<size_t>(1152) * 2 * 2;
+
     return check_mp3_stream(mp3, false, 0, false, info, all) &&
            check_mp3_stream(mp3, true, 13, false, info, all) &&
-           check_mp3_stream(mp3, true, 417, false, info, all);
+           check_mp3_stream(mp3, true, 417, false, info, all) &&
+           check_mp3_stream(one_frame, false, 0, false, info, one_frame_pcm) &&
+           check_mp3_stream(one_frame, true, 13, false, info, one_frame_pcm);
 #else
     return true;  // micro-mp3 before 0.5.0 has no Layer II decoding
 #endif
