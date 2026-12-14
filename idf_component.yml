@@ -22,7 +22,7 @@ dependencies:
     rules:
       - if: "$CONFIG{MICRO_DECODER_CODEC_OPUS} == True"
   esphome/micro-vorbis:
-    version: ">=0.1.0"
+    version: ">=0.2.1"
     rules:
       - if: "$CONFIG{MICRO_DECODER_CODEC_VORBIS} == True"
   esphome/micro-wav:

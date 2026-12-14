@@ -165,6 +165,9 @@ private:
 #ifdef MICRO_DECODER_CODEC_VORBIS
     /// @brief Decodes one iteration of Vorbis data
     FileDecoderState decode_vorbis(const uint8_t* data, size_t len, size_t& bytes_consumed);
+    /// @brief Grows the output buffer to one frame of the Vorbis stream's PCM if it is smaller
+    /// @return false if the reallocation fails
+    bool ensure_vorbis_frame_fits();
 #endif
 #ifdef MICRO_DECODER_CODEC_WAV
     /// @brief Decodes one iteration of WAV data
@@ -239,7 +242,7 @@ private:
     // ========================================
     bool allocation_ok_{false};
     bool end_of_file_{false};
-    // FLAC, MP3 and Opus: the codec may still hold output that a call with no input emits.
+    // FLAC, MP3, Opus and Vorbis: the codec may still hold output that a call with no input emits.
     // Cleared before each codec call; set again when it outputs samples or reads a stream
     // header, or when micro-mp3 buffers input it can't decode yet. A codec holding output
     // emits it before reading more input, so otherwise a call that outputs nothing leaves

@@ -590,6 +590,7 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
         // microVorbis reports bytes_decoded in bytes (all channels), not samples.
         if (bytes_decoded > 0 && this->stream_info_.has_value()) {
             this->output_buffer_.increase_length(bytes_decoded);
+            this->output_may_be_pending_ = true;
         }
     } else if (result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
         const auto& info = this->vorbis_decoder_->get_pcm_format();
@@ -597,22 +598,20 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
             AudioStreamInfo(static_cast<uint8_t>(info.bits_per_sample()),
                             static_cast<uint8_t>(info.num_channels()), info.sample_rate());
 
-        this->free_buffer_required_ = info.max_output_bytes();
-        if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-            if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
-                return FileDecoderState::FAILED;
-            }
+        // micro-vorbis outputs a packet that doesn't fit over several calls, so the buffer only
+        // needs one frame. Growing it to max_output_bytes() instead would take 16 KB for stereo
+        // with 4096-sample long blocks, and 64 KB for 7.1.
+        if (!this->ensure_vorbis_frame_fits()) {
+            return FileDecoderState::FAILED;
         }
     } else if (result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
         return FileDecoderState::END_OF_FILE;
     } else if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA) {
         return FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_vorbis::OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL) {
-        this->free_buffer_required_ = this->vorbis_decoder_->get_required_output_bytes();
-        if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-            if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
-                return FileDecoderState::FAILED;
-            }
+        // Less room than one frame; not reachable once STREAM_INFO_READY has sized the buffer
+        if (!this->ensure_vorbis_frame_fits()) {
+            return FileDecoderState::FAILED;
         }
     } else {
         MD_LOGE(TAG, "Vorbis decoder error: %d", static_cast<int>(result));
@@ -620,6 +619,18 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
     }
 
     return FileDecoderState::MORE_TO_PROCESS;
+}
+
+bool AudioDecoder::ensure_vorbis_frame_fits() {
+    const auto& info = this->vorbis_decoder_->get_pcm_format();
+    const size_t frame_bytes = static_cast<size_t>(info.num_channels()) * info.bytes_per_sample();
+    if (this->output_buffer_.capacity() < frame_bytes &&
+        !this->output_buffer_.reallocate(frame_bytes)) {
+        return false;
+    }
+    // Decode only into an empty buffer, so each call outputs as much as possible
+    this->free_buffer_required_ = this->output_buffer_.capacity();
+    return true;
 }
 #endif  // MICRO_DECODER_CODEC_VORBIS
 
