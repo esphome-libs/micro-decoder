@@ -2220,6 +2220,60 @@ static bool test_mp3_layer_switch_continues() {
 #endif
 }
 
+static bool test_mp3_input_pause_keeps_layer3() {
+    // micro-mp3 takes a call with no input as the end of the stream, and then accepts an
+    // unconfirmed header that would start a Layer I/II stream. A Layer III stream joined
+    // mid-frame can begin with junk that looks like one. If the input pauses right after that
+    // junk, the decoder must wait for more input rather than drain, or it locks onto the false
+    // header: the wrong stream format, then a format change that fails the stream.
+#ifdef MD_TEST_MP3_LAYER12
+    // A Layer II header at 48 kHz (bitrate index 8, 128 kbps: a 384-byte frame), not followed
+    // by a header, then junk, then the real Layer III stream at 44.1 kHz
+    constexpr size_t FALSE_FRAME = 384;
+    constexpr size_t FRAMES = 8;
+    std::vector<uint8_t> mp3 = {0xFF, 0xFD, 0x84, 0x00};
+    mp3.insert(mp3.end(), FALSE_FRAME - 4 + 50, 0);
+    append_mp3_frames(mp3, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
+
+    RingBuffer rb;
+    CHECK(rb.create(64 * 1024));
+    auto write = [&](size_t from, size_t to) {
+        uint8_t* dest = nullptr;
+        size_t space = 0;
+        rb.write_acquire(&dest, &space, to - from, 0);
+        if (space != to - from) {
+            return false;
+        }
+        std::memcpy(dest, mp3.data() + from, space);
+        rb.write_commit(space);
+        return true;
+    };
+
+    CaptureListener listener;
+    AudioDecoder decoder(8192);
+    decoder.set_source(&rb);
+    CHECK(decoder.start(AudioFileType::MP3));
+
+    // The reader stalls right after the false frame, still connected
+    CHECK(write(0, FALSE_FRAME));
+    for (int i = 0; i < 3; i++) {
+        CHECK(decoder.decode(false, &listener, 0) == AudioDecoderState::DECODING);
+    }
+    CHECK(write(FALSE_FRAME, mp3.size()));
+
+    AudioDecoderState state = AudioDecoderState::DECODING;
+    for (int i = 0; i < 1000 && state == AudioDecoderState::DECODING; i++) {
+        state = decoder.decode(true, &listener, 0);
+    }
+    CHECK(state == AudioDecoderState::FINISHED);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == AudioStreamInfo(16, 2, 44100));
+    CHECK_EQ(listener.pcm_size(), FRAMES * 1152 * 2 * 2);
+#endif
+    return true;
+}
+
 static bool check_wav_tiny_transfer_buffer(uint8_t channels, bool url) {
     // A transfer buffer smaller than one WAV frame: micro-wav (>= 0.2.1) outputs whole frames
     // only and returns WAV_DECODER_WARNING_OUTPUT_TOO_SMALL for less, so the decoder must
@@ -3859,6 +3913,7 @@ static const TestCase TESTS[] = {
     {"opus_clip", test_opus_clip},
     {"mp3_format_change_fails", test_mp3_format_change_fails},
     {"mp3_layer_switch_continues", test_mp3_layer_switch_continues},
+    {"mp3_input_pause_keeps_layer3", test_mp3_input_pause_keeps_layer3},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},

@@ -150,6 +150,7 @@ set(DECODER_TESTS
     opus_clip
     mp3_format_change_fails
     mp3_layer_switch_continues
+    mp3_input_pause_keeps_layer3
     play_url_small_ring_buffer
     play_url_persistent_ring_buffer_reuse
     play_url_extension_fallback
