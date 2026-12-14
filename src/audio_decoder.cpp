@@ -460,6 +460,27 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
         this->stream_info_ =
             AudioStreamInfo(this->mp3_decoder_->get_bit_depth(), this->mp3_decoder_->get_channels(),
                             this->mp3_decoder_->get_sample_rate());
+    } else if (result == micro_mp3::MP3_STREAM_INFO_CHANGED) {
+        // A mid-stream change of sample rate, channel count, MPEG version or (with micro-mp3's
+        // optional Layer I/II decoding) layer. The listener can't be reconfigured mid-stream, so
+        // only a change it can't hear goes on, such as a layer switch at the same rate.
+        const AudioStreamInfo info(this->mp3_decoder_->get_bit_depth(),
+                                   this->mp3_decoder_->get_channels(),
+                                   this->mp3_decoder_->get_sample_rate());
+        if (!this->stream_info_sent_ && this->output_buffer_.available() == 0) {
+            // Nothing has reached the listener yet, so it can still take the new format. A
+            // stream joined mid-frame can start with junk that micro-mp3 accepts as a Layer III
+            // header (it doesn't confirm those); when that false frame fails to decode, the real
+            // stream's first header reports a change from a format nobody heard.
+            this->stream_info_ = info;
+        } else if (!this->stream_info_.has_value() || info != this->stream_info_.value()) {
+            MD_LOGE(TAG, "MP3 stream format changed mid-stream: %u Hz, %u channels",
+                    static_cast<unsigned>(info.get_sample_rate()),
+                    static_cast<unsigned>(info.get_channels()));
+            return FileDecoderState::FAILED;
+        }
+        // The frame whose header this is waits, undecoded, for the next call
+        this->output_may_be_pending_ = true;
     } else if (result == micro_mp3::MP3_NEED_MORE_DATA) {
         if (codec_consumed > 0) {
             // The bytes went into micro-mp3's own buffer, which may now hold a whole frame it
@@ -476,12 +497,14 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
                 return FileDecoderState::FAILED;
             }
         }
-    } else if (result == micro_mp3::MP3_ALLOCATION_FAILED) {
-        MD_LOGE(TAG, "MP3 decoder: allocation failed");
-        return FileDecoderState::FAILED;
-    } else {
-        // MP3_DECODE_ERROR or MP3_INPUT_INVALID: recoverable
+    } else if (result == micro_mp3::MP3_DECODE_ERROR) {
+        // A corrupt frame: the decoder skips it and resyncs on the next frame header
         return FileDecoderState::POTENTIALLY_FAILED;
+    } else {
+        // Not recoverable: a failed allocation fails again on every call, and
+        // MP3_INPUT_INVALID is a caller error (a null pointer), so retrying changes nothing
+        MD_LOGE(TAG, "MP3 decoder failed: %d", static_cast<int>(result));
+        return FileDecoderState::FAILED;
     }
 
     return FileDecoderState::MORE_TO_PROCESS;
