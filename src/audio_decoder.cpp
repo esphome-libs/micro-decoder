@@ -443,6 +443,13 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
             AudioStreamInfo(this->mp3_decoder_->get_bit_depth(), this->mp3_decoder_->get_channels(),
                             this->mp3_decoder_->get_sample_rate());
     } else if (result == micro_mp3::MP3_NEED_MORE_DATA) {
+        if (codec_consumed > 0) {
+            // The bytes went into micro-mp3's own buffer, which may now hold a whole frame it
+            // can't decode yet. With Layer I/II decoding built in, a frame that starts a Layer
+            // I/II stream waits for the next header to confirm it; in a one-frame stream only a
+            // call with no input releases it.
+            this->output_may_be_pending_ = true;
+        }
         return FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_mp3::MP3_OUTPUT_BUFFER_TOO_SMALL) {
         this->free_buffer_required_ = micro_mp3::MP3_MIN_OUTPUT_BUFFER_BYTES;

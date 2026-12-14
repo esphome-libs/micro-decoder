@@ -237,8 +237,9 @@ private:
     bool end_of_file_{false};
     // FLAC, MP3 and Opus: the codec may still hold output that a call with no input emits.
     // Cleared before each codec call; set again when it outputs samples or reads a stream
-    // header. A codec holding output emits it before reading more input, so a call that
-    // outputs nothing leaves nothing behind.
+    // header, or when micro-mp3 buffers input it can't decode yet. A codec holding output
+    // emits it before reading more input, so otherwise a call that outputs nothing leaves
+    // nothing behind.
     bool output_may_be_pending_{false};
     bool stream_info_sent_{false};
 };
