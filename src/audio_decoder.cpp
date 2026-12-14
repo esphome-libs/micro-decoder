@@ -108,9 +108,9 @@ bool AudioDecoder::start(AudioFileType file_type) {
 #ifdef MICRO_DECODER_CODEC_WAV
         case AudioFileType::WAV:
             this->wav_decoder_ = std::make_unique<micro_wav::WAVDecoder>();
-            // micro-wav needs room for one whole frame per call and returns
-            // WAV_DECODER_WARNING_OUTPUT_TOO_SMALL otherwise. Its largest frame is 32 channels of
-            // 4 bytes, 128 bytes, so this floor always holds one.
+            // micro-wav (>= 0.2.1) needs room for one whole frame per call and returns
+            // WAV_DECODER_WARNING_OUTPUT_TOO_SMALL otherwise; older releases need one sample. Its
+            // largest frame is 32 channels of 4 bytes, 128 bytes, so this floor always holds one.
             this->free_buffer_required_ = 1024;
             if (this->output_buffer_.capacity() < this->free_buffer_required_) {
                 if (!this->output_buffer_.allocate(this->free_buffer_required_)) {

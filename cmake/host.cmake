@@ -78,7 +78,14 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
 
     # =========================================================================
     # External dependencies
+    #
+    # Each codec's release tag is a cache variable so CI can also test the
+    # oldest releases idf_component.yml allows. The defaults are the latest.
     # =========================================================================
+    set(MICRO_DECODER_FLAC_TAG v0.4.0 CACHE STRING "micro-flac release tag to build against")
+    set(MICRO_DECODER_MP3_TAG  v0.5.1 CACHE STRING "micro-mp3 release tag to build against")
+    set(MICRO_DECODER_OPUS_TAG v0.5.1 CACHE STRING "micro-opus release tag to build against")
+    set(MICRO_DECODER_WAV_TAG  v0.2.2 CACHE STRING "micro-wav release tag to build against")
 
     # micro-flac
     if(MICRO_DECODER_CODEC_FLAC)
@@ -86,7 +93,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_flac
             GIT_REPOSITORY https://github.com/esphome-libs/micro-flac.git
-            GIT_TAG        v0.4.0
+            GIT_TAG        ${MICRO_DECODER_FLAC_TAG}
             GIT_SUBMODULES "lib/micro-ogg-demuxer"
         )
         FetchContent_MakeAvailable(micro_flac)
@@ -98,7 +105,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_mp3
             GIT_REPOSITORY https://github.com/esphome-libs/micro-mp3.git
-            GIT_TAG        v0.5.1
+            GIT_TAG        ${MICRO_DECODER_MP3_TAG}
             GIT_SHALLOW    TRUE
         )
         FetchContent_MakeAvailable(micro_mp3)
@@ -111,7 +118,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_opus
             GIT_REPOSITORY https://github.com/esphome-libs/micro-opus.git
-            GIT_TAG        v0.5.1
+            GIT_TAG        ${MICRO_DECODER_OPUS_TAG}
             GIT_SUBMODULES "lib/opus" "lib/micro-ogg-demuxer"
         )
         FetchContent_MakeAvailable(micro_opus)
@@ -136,7 +143,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
         FetchContent_Declare(
             micro_wav
             GIT_REPOSITORY https://github.com/esphome-libs/micro-wav.git
-            GIT_TAG        v0.2.2
+            GIT_TAG        ${MICRO_DECODER_WAV_TAG}
             GIT_SHALLOW    TRUE
         )
         FetchContent_MakeAvailable(micro_wav)
