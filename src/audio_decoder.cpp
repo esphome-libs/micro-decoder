@@ -66,7 +66,7 @@ bool AudioDecoder::start(AudioFileType file_type) {
     this->stream_info_.reset();
     this->stream_info_sent_ = false;
     this->end_of_file_ = false;
-    this->flac_output_may_be_pending_ = false;
+    this->output_may_be_pending_ = false;
     this->potentially_failed_count_ = 0;
     this->acquired_data_ = nullptr;
     this->acquired_available_ = 0;
@@ -148,8 +148,7 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
             input_empty =
                 (this->acquired_available_ == 0) && (this->source_ring_buffer_->available() == 0);
         }
-        if (this->output_buffer_.available() == 0 && input_empty &&
-            !this->flac_output_may_be_pending_) {
+        if (this->output_buffer_.available() == 0 && input_empty && !this->output_may_be_pending_) {
             this->release_acquired();
             return AudioDecoderState::FINISHED;
         }
@@ -209,47 +208,27 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
             break;
         }
 
-        if (input_len == 0) {
+        // With the input empty, a codec that may still hold part of a frame is called with no
+        // input to output it. Otherwise there is nothing to do until more input arrives.
+        const bool draining = (input_len == 0);
+        if (draining && !this->output_may_be_pending_) {
             state = FileDecoderState::IDLE;
-#ifdef MICRO_DECODER_CODEC_FLAC
-            if (this->file_type_ == AudioFileType::FLAC) {
-                // micro-flac (>= 0.4.0) can hold part of a decoded frame back, e.g. the first
-                // frame of a stream with no STREAMINFO. Calls with no input output it.
-                state = this->decode_flac(nullptr, 0, bytes_consumed);
-            }
-#endif
         } else {
+            if (draining) {
+                // Older codec releases (micro-flac < 0.4.0, micro-mp3 and micro-opus < 0.5.0)
+                // reject a null input even with length 0. They never hold output back, so they
+                // answer with nothing.
+                static const uint8_t NO_INPUT = 0;
+                input_data = &NO_INPUT;
+            }
             bytes_consumed = 0;
-            switch (this->file_type_) {
-#ifdef MICRO_DECODER_CODEC_FLAC
-                case AudioFileType::FLAC:
-                    state = this->decode_flac(input_data, input_len, bytes_consumed);
-                    break;
-#endif
-#ifdef MICRO_DECODER_CODEC_MP3
-                case AudioFileType::MP3:
-                    state = this->decode_mp3(input_data, input_len, bytes_consumed);
-                    break;
-#endif
-#ifdef MICRO_DECODER_CODEC_OPUS
-                case AudioFileType::OPUS:
-                    state = this->decode_opus(input_data, input_len, bytes_consumed);
-                    break;
-#endif
-#ifdef MICRO_DECODER_CODEC_VORBIS
-                case AudioFileType::VORBIS:
-                    state = this->decode_vorbis(input_data, input_len, bytes_consumed);
-                    break;
-#endif
-#ifdef MICRO_DECODER_CODEC_WAV
-                case AudioFileType::WAV:
-                    state = this->decode_wav(input_data, input_len, bytes_consumed);
-                    break;
-#endif
-                case AudioFileType::NONE:
-                default:
-                    state = FileDecoderState::IDLE;
-                    break;
+            this->output_may_be_pending_ = false;
+            state = this->decode_codec(input_data, input_len, bytes_consumed);
+
+            if (draining && !this->output_may_be_pending_ && state != FileDecoderState::FAILED) {
+                // Nothing was held back, whatever the codec returned: micro-opus, for one,
+                // returns OGG_OPUS_INPUT_INVALID once it has seen the end-of-stream page
+                state = FileDecoderState::IDLE;
             }
 
             // A codec that reports consuming more than it was given would push the input
@@ -301,20 +280,45 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
 }
 
 // ============================================================================
+// Codec dispatch
+// ============================================================================
+
+AudioDecoder::FileDecoderState AudioDecoder::decode_codec(const uint8_t* data, size_t len,
+                                                          size_t& bytes_consumed) {
+    switch (this->file_type_) {
+#ifdef MICRO_DECODER_CODEC_FLAC
+        case AudioFileType::FLAC:
+            return this->decode_flac(data, len, bytes_consumed);
+#endif
+#ifdef MICRO_DECODER_CODEC_MP3
+        case AudioFileType::MP3:
+            return this->decode_mp3(data, len, bytes_consumed);
+#endif
+#ifdef MICRO_DECODER_CODEC_OPUS
+        case AudioFileType::OPUS:
+            return this->decode_opus(data, len, bytes_consumed);
+#endif
+#ifdef MICRO_DECODER_CODEC_VORBIS
+        case AudioFileType::VORBIS:
+            return this->decode_vorbis(data, len, bytes_consumed);
+#endif
+#ifdef MICRO_DECODER_CODEC_WAV
+        case AudioFileType::WAV:
+            return this->decode_wav(data, len, bytes_consumed);
+#endif
+        case AudioFileType::NONE:
+        default:
+            return FileDecoderState::IDLE;
+    }
+}
+
+// ============================================================================
 // FLAC decode
 // ============================================================================
 
 #ifdef MICRO_DECODER_CODEC_FLAC
 AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, size_t len,
                                                          size_t& bytes_consumed) {
-    // A call with no input only drains pending output. Only micro-flac >= 0.4.0 documents a
-    // null input as allowed with length 0, so point at an empty buffer instead.
-    static const uint8_t NO_INPUT = 0;
-    const bool draining = (len == 0);
-    if (data == nullptr) {
-        data = &NO_INPUT;
-    }
-
     size_t codec_consumed = 0;
     size_t samples_decoded = 0;
 
@@ -328,14 +332,11 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
         if (samples_decoded > 0 && this->stream_info_.has_value()) {
             this->output_buffer_.increase_length(this->stream_info_.value().samples_to_bytes(
                 static_cast<uint32_t>(samples_decoded)));
-            this->flac_output_may_be_pending_ = true;
-        } else if (draining) {
-            this->flac_output_may_be_pending_ = false;
-            return FileDecoderState::IDLE;
+            this->output_may_be_pending_ = true;
         }
     } else if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
-        // A stream with no STREAMINFO leaves its first frame pending here
-        this->flac_output_may_be_pending_ = true;
+        // micro-flac (>= 0.4.0) holds the first frame of a stream with no STREAMINFO here
+        this->output_may_be_pending_ = true;
         const auto& info = this->flac_decoder_->get_stream_info();
         this->stream_info_ =
             AudioStreamInfo(static_cast<uint8_t>(info.bits_per_sample()),
@@ -350,12 +351,9 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
             }
         }
     } else if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
-        this->flac_output_may_be_pending_ = false;
         return FileDecoderState::END_OF_FILE;
     } else if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
-        // Never returned while output is pending
-        this->flac_output_may_be_pending_ = false;
-        return draining ? FileDecoderState::IDLE : FileDecoderState::MORE_TO_PROCESS;
+        return FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
         const auto& info = this->flac_decoder_->get_stream_info();
         this->free_buffer_required_ =
@@ -429,8 +427,11 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
         if (samples_decoded > 0 && this->stream_info_.has_value()) {
             this->output_buffer_.increase_length(
                 this->stream_info_.value().frames_to_bytes(static_cast<uint32_t>(samples_decoded)));
+            this->output_may_be_pending_ = true;
         }
     } else if (result == micro_mp3::MP3_STREAM_INFO_READY) {
+        // The frame whose header this is waits, undecoded, for the next call
+        this->output_may_be_pending_ = true;
         this->stream_info_ =
             AudioStreamInfo(this->mp3_decoder_->get_bit_depth(), this->mp3_decoder_->get_channels(),
                             this->mp3_decoder_->get_sample_rate());
@@ -482,8 +483,12 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_opus(const uint8_t* data, si
         if (samples_decoded > 0 && this->stream_info_.has_value()) {
             this->output_buffer_.increase_length(
                 this->stream_info_.value().frames_to_bytes(static_cast<uint32_t>(samples_decoded)));
+            this->output_may_be_pending_ = true;
         }
     } else if (result == micro_opus::OGG_OPUS_OUTPUT_BUFFER_TOO_SMALL) {
+        // The packet that returned this is dropped. micro-opus (>= 0.5.0) returns it only for
+        // multistream (more than 2 channels), which needs a whole packet's room; mono and
+        // stereo output a packet that doesn't fit over several calls instead.
         this->free_buffer_required_ = this->opus_decoder_->get_required_output_buffer_size();
         if (this->output_buffer_.capacity() < this->free_buffer_required_) {
             if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
@@ -491,7 +496,11 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_opus(const uint8_t* data, si
             }
         }
     } else {
-        MD_LOGE(TAG, "Opus decoder error: %" PRId8, result);
+        // A call with no input after the end-of-stream page returns OGG_OPUS_INPUT_INVALID; it
+        // only checks for held-back output, and decode() takes it as finding none
+        if (len > 0) {
+            MD_LOGE(TAG, "Opus decoder error: %" PRId8, result);
+        }
         return FileDecoderState::POTENTIALLY_FAILED;
     }
 

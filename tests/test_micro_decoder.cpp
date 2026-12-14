@@ -1827,9 +1827,15 @@ static bool test_play_url_stream() {
     return check_play_url_stream("audio/wav") && check_play_url_stream("audio/vnd.wave; codec=1");
 }
 
-static bool check_flac_round_trip(uint8_t channels, size_t frames, bool url, size_t chunk_size) {
+static bool check_flac_round_trip(uint8_t channels, size_t frames, bool url, size_t chunk_size,
+                                  bool streaminfo = true) {
     std::vector<uint8_t> payload;
     std::vector<uint8_t> flac = make_flac(channels, frames, 4096, &payload);
+    if (!streaminfo) {
+        // Frames only, as when joining a multicast stream mid-way. micro-flac reads the
+        // format from the first frame and holds that frame back at HEADER_READY.
+        flac.erase(flac.begin(), flac.begin() + 4 + 4 + 34);  // magic, STREAMINFO
+    }
 
     CaptureListener listener;
     DecoderSource src;
@@ -1870,7 +1876,14 @@ static bool test_flac_round_trip() {
     return check_flac_round_trip(2, 10000, false, 0) &&   // const buffer, stereo
            check_flac_round_trip(1, 5000, false, 0) &&    // const buffer, mono
            check_flac_round_trip(2, 10000, true, 777) &&  // HTTP, stereo
-           check_flac_round_trip(1, 5000, true, 13);      // HTTP, mono, tiny chunks
+           check_flac_round_trip(1, 5000, true, 13)       // HTTP, mono, tiny chunks
+#ifdef MD_TEST_FLAC_NO_STREAMINFO
+           // No STREAMINFO: a single frame, held back whole until the input runs out, and
+           // several frames over HTTP
+           && check_flac_round_trip(2, 3000, false, 0, false) &&
+           check_flac_round_trip(2, 10000, true, 777, false)
+#endif
+        ;
 }
 
 static bool test_flac_header_error_fails_at_once() {
@@ -1937,6 +1950,150 @@ static bool test_flac_corrupt_tail() {
     CHECK(pump_to_completion(src, listener));
     CHECK(listener.pcm() == payload);
     return true;
+}
+
+// ============================================================================
+// Encoded clips
+//
+// The decode benchmark's clips (examples/decode_benchmark/main), each checked against a
+// reference decode made by calling the codec directly with a whole-frame output buffer.
+// ============================================================================
+
+static std::vector<uint8_t> read_clip(const char* name) {
+    std::string path = std::string(MD_TEST_CLIPS_DIR) + "/" + name;
+    std::vector<uint8_t> data;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        std::printf("    cannot open %s\n", path.c_str());
+        return data;
+    }
+    uint8_t chunk[4096];
+    size_t n = 0;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        data.insert(data.end(), chunk, chunk + n);
+    }
+    std::fclose(f);
+    return data;
+}
+
+// Interleaved 16-bit PCM of an MP3 stream, or empty on any error. Each call gets room for a
+// whole MP3 frame, so nothing is ever left pending and the input running out ends the stream.
+static std::vector<uint8_t> reference_mp3(const std::vector<uint8_t>& mp3) {
+    micro_mp3::Mp3Decoder decoder;
+    std::vector<uint8_t> out(micro_mp3::MP3_MIN_OUTPUT_BUFFER_BYTES);
+    std::vector<uint8_t> pcm;
+    size_t pos = 0;
+    int stalls = 0;
+    while (pos < mp3.size() && stalls < 2) {
+        size_t consumed = 0;
+        size_t samples = 0;
+        micro_mp3::Mp3Result result = decoder.decode(mp3.data() + pos, mp3.size() - pos,
+                                                     out.data(), out.size(), consumed, samples);
+        if (result < 0) {
+            return {};
+        }
+        pos += consumed;
+        const size_t bytes = samples * decoder.get_channels() * 2;
+        pcm.insert(pcm.end(), out.begin(), out.begin() + static_cast<ptrdiff_t>(bytes));
+        // A truncated last frame is left buffered: two calls in a row with nothing done
+        stalls = (consumed == 0 && samples == 0) ? stalls + 1 : 0;
+    }
+    return pcm;
+}
+
+// Interleaved 16-bit PCM of an Ogg Opus stream, or empty on any error. Each call gets room for
+// a 120 ms packet, the longest, so nothing is ever left pending.
+static std::vector<uint8_t> reference_opus(const std::vector<uint8_t>& ogg) {
+    micro_opus::OggOpusDecoder decoder;
+    std::vector<uint8_t> out(static_cast<size_t>(5760) * 2 * 2);  // 120 ms of 48 kHz stereo
+    std::vector<uint8_t> pcm;
+    size_t pos = 0;
+    while (pos < ogg.size()) {
+        size_t consumed = 0;
+        size_t samples = 0;
+        micro_opus::OggOpusResult result = decoder.decode(
+            ogg.data() + pos, ogg.size() - pos, out.data(), out.size(), consumed, samples);
+        if (result != micro_opus::OGG_OPUS_OK || (consumed == 0 && samples == 0)) {
+            return {};
+        }
+        pos += consumed;
+        const size_t bytes = samples * decoder.get_channels() * 2;
+        pcm.insert(pcm.end(), out.begin(), out.begin() + static_cast<ptrdiff_t>(bytes));
+    }
+    return pcm;
+}
+
+// Plays an encoded clip through play_buffer() or play_url() and checks the PCM against the
+// reference decode
+static bool check_clip(const std::vector<uint8_t>& encoded, const std::vector<uint8_t>& reference,
+                       AudioFileType type, const char* content_type, const AudioStreamInfo& info,
+                       size_t transfer_buffer_size, bool url) {
+    CHECK(!encoded.empty());
+    CHECK(!reference.empty());
+
+    DecoderConfig config;
+    config.transfer_buffer_size = transfer_buffer_size;
+    CaptureListener listener;
+    listener.max_consume = 333;  // the output buffer rarely empties in one write
+    DecoderSource src(config);
+    src.set_listener(&listener);
+    TestHttpServer server;
+    if (url) {
+        TestHttpServer::Response resp;
+        resp.content_type = content_type;
+        resp.body = encoded;
+        resp.chunk_size = 777;
+        CHECK(server.start(resp));
+        CHECK(src.play_url(server.url("/stream")));
+    } else {
+        CHECK(src.play_buffer(encoded.data(), encoded.size(), type));
+    }
+    CHECK(pump_to_completion(src, listener, 30000));
+
+    CHECK(!listener.saw_state(DecoderState::FAILED));
+    CHECK(src.state() == DecoderState::IDLE);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == info);
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), reference.size());
+    CHECK(pcm == reference);
+
+    src.stop();
+    if (url) {
+        server.stop();
+    }
+    return true;
+}
+
+static bool test_mp3_clip() {
+    // The decoder gives micro-mp3 room for a whole frame per call however small the transfer
+    // buffer, so nothing is ever left pending and the stream ends with its last frame
+    std::vector<uint8_t> mp3 = read_clip("clip.mp3");
+    std::vector<uint8_t> reference = reference_mp3(mp3);
+    const AudioStreamInfo info(16, 1, 48000);
+    return check_clip(mp3, reference, AudioFileType::MP3, "audio/mpeg", info, 8192, false) &&
+           check_clip(mp3, reference, AudioFileType::MP3, "audio/mpeg", info, 16, false) &&
+           check_clip(mp3, reference, AudioFileType::MP3, "audio/mpeg", info, 16, true);
+}
+
+static bool test_opus_clip() {
+    std::vector<uint8_t> opus = read_clip("clip.opus");
+    std::vector<uint8_t> reference = reference_opus(opus);
+    const AudioStreamInfo info(16, 1, 48000);
+    const char* type = "audio/ogg; codecs=opus";
+    return check_clip(opus, reference, AudioFileType::OPUS, type, info, 8192, false) &&
+           check_clip(opus, reference, AudioFileType::OPUS, type, info, 8192, true)
+#ifdef MD_TEST_OPUS_SPLITS_PACKETS
+           // The clip is mono, so a 20 ms packet is 1920 bytes and a 500-byte transfer buffer
+           // leaves part of every packet pending in micro-opus. The last packet is trimmed to
+           // 6.5 ms, 624 bytes: still more than fits, so its end is lost unless the decoder
+           // drains it after the input runs out. (Older releases drop the first packet that
+           // doesn't fit, and the decoder grows the buffer.)
+           && check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, false) &&
+           check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, true)
+#endif
+        ;
 }
 
 static bool check_wav_tiny_transfer_buffer(uint8_t channels, bool url) {
@@ -3574,6 +3731,8 @@ static const TestCase TESTS[] = {
     {"flac_recovers_after_corrupt_frame", test_flac_recovers_after_corrupt_frame},
     {"flac_corrupt_tail", test_flac_corrupt_tail},
     {"wav_tiny_transfer_buffer", test_wav_tiny_transfer_buffer},
+    {"mp3_clip", test_mp3_clip},
+    {"opus_clip", test_opus_clip},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
