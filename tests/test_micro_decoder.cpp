@@ -2190,11 +2190,50 @@ static bool test_mp3_format_change_fails() {
            check_mp3_stream(channel_change, true, 13, true, info, FIRST_PART);
 }
 
+#ifdef MD_TEST_MP3_LAYER12
+/// @brief Decodes an MP3 stream from a ring buffer whose input pauses after pause_at bytes
+///
+/// The decoder runs a few times while the reader is still connected but has nothing more to
+/// give, then gets the rest of the input and runs until it finishes or fails.
+static bool play_mp3_with_pause(const std::vector<uint8_t>& mp3, size_t pause_at,
+                                CaptureListener& listener, AudioDecoderState& end_state) {
+    RingBuffer rb;
+    CHECK(rb.create(64 * 1024));
+    auto write = [&](size_t from, size_t to) {
+        uint8_t* dest = nullptr;
+        size_t space = 0;
+        rb.write_acquire(&dest, &space, to - from, 0);
+        if (space != to - from) {
+            return false;
+        }
+        std::memcpy(dest, mp3.data() + from, space);
+        rb.write_commit(space);
+        return true;
+    };
+
+    AudioDecoder decoder(8192);
+    decoder.set_source(&rb);
+    CHECK(decoder.start(AudioFileType::MP3));
+
+    CHECK(write(0, pause_at));
+    for (int i = 0; i < 3; i++) {
+        CHECK(decoder.decode(false, &listener, 0) == AudioDecoderState::DECODING);
+    }
+    CHECK(write(pause_at, mp3.size()));
+
+    end_state = AudioDecoderState::DECODING;
+    for (int i = 0; i < 1000 && end_state == AudioDecoderState::DECODING; i++) {
+        end_state = decoder.decode(true, &listener, 0);
+    }
+    return true;
+}
+#endif
+
 static bool test_mp3_layer_switch_continues() {
     // A switch from Layer III to Layer II at the same rate and channel count changes nothing
     // the listener hears, so the stream plays on. micro-mp3 holds the first Layer II frame back
-    // when it reports the change; it must still come out, last frames included. A stream of a
-    // single Layer II frame must come out too.
+    // when it reports the change; it must still come out, last frames included, and also when
+    // it is the last frame of the stream. A stream of a single Layer II frame must come out too.
 #ifdef MD_TEST_MP3_LAYER12
     constexpr size_t FRAMES = 8;
     std::vector<uint8_t> mp3;
@@ -2210,11 +2249,32 @@ static bool test_mp3_layer_switch_continues() {
     append_mp3_frames(one_frame, Mp3Frame::MPEG1_LAYER2, true, 1);
     const size_t one_frame_pcm = static_cast<size_t>(1152) * 2 * 2;
 
-    return check_mp3_stream(mp3, false, 0, false, info, all) &&
-           check_mp3_stream(mp3, true, 13, false, info, all) &&
-           check_mp3_stream(mp3, true, 417, false, info, all) &&
-           check_mp3_stream(one_frame, false, 0, false, info, one_frame_pcm) &&
-           check_mp3_stream(one_frame, true, 13, false, info, one_frame_pcm);
+    CHECK(check_mp3_stream(mp3, false, 0, false, info, all) &&
+          check_mp3_stream(mp3, true, 13, false, info, all) &&
+          check_mp3_stream(mp3, true, 417, false, info, all) &&
+          check_mp3_stream(one_frame, false, 0, false, info, one_frame_pcm) &&
+          check_mp3_stream(one_frame, true, 13, false, info, one_frame_pcm));
+
+    // The switched frame as the last one. micro-mp3 takes a layer switch only once the next
+    // header confirms it, so the stream ends on that frame plus the first 4 bytes of another.
+    // The input pauses partway through the frame, so micro-mp3 buffers it; the
+    // STREAM_INFO_CHANGED call then consumes the last of the input and holds the frame, which
+    // only the drain at the end of the input outputs.
+    constexpr size_t SWITCH_LEAD = 3;
+    std::vector<uint8_t> switch_last;
+    append_mp3_frames(switch_last, Mp3Frame::MPEG1_LAYER3, true, SWITCH_LEAD);
+    append_mp3_frames(switch_last, Mp3Frame::MPEG1_LAYER2, true, 1);
+    switch_last.insert(switch_last.end(), {0xFF, 0xFD, 0x80, 0x00});
+
+    CaptureListener listener;
+    AudioDecoderState end_state = AudioDecoderState::DECODING;
+    CHECK(play_mp3_with_pause(switch_last, switch_last.size() - 200, listener, end_state));
+    CHECK(end_state == AudioDecoderState::FINISHED);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == info);
+    CHECK_EQ(listener.pcm_size(), (SWITCH_LEAD + 1) * 1152 * 2 * 2);
+    return true;
 #else
     return true;  // micro-mp3 before 0.5.0 has no Layer II decoding
 #endif
@@ -2235,36 +2295,10 @@ static bool test_mp3_input_pause_keeps_layer3() {
     mp3.insert(mp3.end(), FALSE_FRAME - 4 + 50, 0);
     append_mp3_frames(mp3, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
 
-    RingBuffer rb;
-    CHECK(rb.create(64 * 1024));
-    auto write = [&](size_t from, size_t to) {
-        uint8_t* dest = nullptr;
-        size_t space = 0;
-        rb.write_acquire(&dest, &space, to - from, 0);
-        if (space != to - from) {
-            return false;
-        }
-        std::memcpy(dest, mp3.data() + from, space);
-        rb.write_commit(space);
-        return true;
-    };
-
-    CaptureListener listener;
-    AudioDecoder decoder(8192);
-    decoder.set_source(&rb);
-    CHECK(decoder.start(AudioFileType::MP3));
-
     // The reader stalls right after the false frame, still connected
-    CHECK(write(0, FALSE_FRAME));
-    for (int i = 0; i < 3; i++) {
-        CHECK(decoder.decode(false, &listener, 0) == AudioDecoderState::DECODING);
-    }
-    CHECK(write(FALSE_FRAME, mp3.size()));
-
+    CaptureListener listener;
     AudioDecoderState state = AudioDecoderState::DECODING;
-    for (int i = 0; i < 1000 && state == AudioDecoderState::DECODING; i++) {
-        state = decoder.decode(true, &listener, 0);
-    }
+    CHECK(play_mp3_with_pause(mp3, FALSE_FRAME, listener, state));
     CHECK(state == AudioDecoderState::FINISHED);
     std::vector<AudioStreamInfo> infos = listener.infos();
     CHECK_EQ(infos.size(), 1u);
