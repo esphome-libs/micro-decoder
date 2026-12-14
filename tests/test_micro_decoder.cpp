@@ -278,6 +278,41 @@ static std::vector<uint8_t> make_flac(uint8_t channels, size_t frames, uint16_t 
 }
 
 // ============================================================================
+// MP3 synthesis
+//
+// Frames of all-zero side info and main data, which decode to silence: enough to change the
+// stream format mid-stream without an encoder.
+// ============================================================================
+
+enum class Mp3Frame : uint8_t {
+    MPEG1_LAYER3,  // 44.1 kHz, 128 kbps, 1152 samples per channel
+    MPEG2_LAYER3,  // 22.05 kHz, 64 kbps, 576 samples per channel
+    MPEG1_LAYER2,  // 44.1 kHz, 128 kbps, 1152 samples per channel
+};
+
+static void append_mp3_frames(std::vector<uint8_t>& mp3, Mp3Frame kind, bool stereo,
+                              size_t count) {
+    uint8_t version_layer = 0xFB;  // MPEG-1 Layer III, no CRC
+    uint8_t rate_byte = 0x90;      // bitrate index 9 (128 kbps), 44.1 kHz, no padding
+    size_t frame_bytes = 417;      // 144 * 128000 / 44100
+    if (kind == Mp3Frame::MPEG2_LAYER3) {
+        version_layer = 0xF3;  // MPEG-2 Layer III, no CRC
+        rate_byte = 0x80;      // bitrate index 8 (64 kbps), 22.05 kHz
+        frame_bytes = 208;     // 72 * 64000 / 22050
+    } else if (kind == Mp3Frame::MPEG1_LAYER2) {
+        version_layer = 0xFD;  // MPEG-1 Layer II, no CRC
+        rate_byte = 0x80;      // bitrate index 8 (128 kbps), 44.1 kHz
+    }
+    for (size_t i = 0; i < count; i++) {
+        mp3.push_back(0xFF);
+        mp3.push_back(version_layer);
+        mp3.push_back(rate_byte);
+        mp3.push_back(stereo ? 0x00 : 0xC0);  // stereo or single channel
+        mp3.insert(mp3.end(), frame_bytes - 4, 0);
+    }
+}
+
+// ============================================================================
 // Ogg synthesis
 // ============================================================================
 
@@ -2100,6 +2135,81 @@ static bool test_opus_clip() {
         ;
 }
 
+static bool check_mp3_stream(const std::vector<uint8_t>& mp3, bool url, size_t chunk_size,
+                             bool expect_failure, const AudioStreamInfo& info,
+                             size_t expect_pcm_bytes) {
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+    TestHttpServer server;
+    if (url) {
+        TestHttpServer::Response resp;
+        resp.content_type = "audio/mpeg";
+        resp.body = mp3;
+        resp.chunk_size = chunk_size;
+        CHECK(server.start(resp));
+        CHECK(src.play_url(server.url("/stream")));
+    } else {
+        CHECK(src.play_buffer(mp3.data(), mp3.size(), AudioFileType::MP3));
+    }
+    CHECK(pump_to_completion(src, listener));
+
+    CHECK(listener.saw_state(DecoderState::FAILED) == expect_failure);
+    std::vector<AudioStreamInfo> infos = listener.infos();
+    CHECK_EQ(infos.size(), 1u);
+    CHECK(infos[0] == info);
+    std::vector<uint8_t> pcm = listener.pcm();
+    CHECK_EQ(pcm.size(), expect_pcm_bytes);
+    CHECK(std::all_of(pcm.begin(), pcm.end(), [](uint8_t b) { return b == 0; }));
+
+    src.stop();
+    if (url) {
+        server.stop();
+    }
+    return true;
+}
+
+static bool test_mp3_format_change_fails() {
+    // The listener can't be reconfigured mid-stream, so a change of sample rate or channel
+    // count fails the stream at the first frame in the new format. Before, it counted as a
+    // recoverable error and the new frames played as the old format.
+    constexpr size_t FRAMES = 8;
+    constexpr size_t FIRST_PART = FRAMES * 1152 * 2 * 2;  // 16-bit stereo
+
+    std::vector<uint8_t> rate_change;  // 44.1 kHz to 22.05 kHz
+    append_mp3_frames(rate_change, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
+    append_mp3_frames(rate_change, Mp3Frame::MPEG2_LAYER3, true, FRAMES);
+    std::vector<uint8_t> channel_change;  // stereo to mono
+    append_mp3_frames(channel_change, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
+    append_mp3_frames(channel_change, Mp3Frame::MPEG1_LAYER3, false, FRAMES);
+
+    const AudioStreamInfo info(16, 2, 44100);
+    return check_mp3_stream(rate_change, false, 0, true, info, FIRST_PART) &&
+           check_mp3_stream(rate_change, true, 13, true, info, FIRST_PART) &&
+           check_mp3_stream(channel_change, false, 0, true, info, FIRST_PART) &&
+           check_mp3_stream(channel_change, true, 13, true, info, FIRST_PART);
+}
+
+static bool test_mp3_layer_switch_continues() {
+    // A switch from Layer III to Layer II at the same rate and channel count changes nothing
+    // the listener hears, so the stream plays on. micro-mp3 holds the first Layer II frame back
+    // when it reports the change; it must still come out, last frames included.
+#ifdef MD_TEST_MP3_LAYER12
+    constexpr size_t FRAMES = 8;
+    std::vector<uint8_t> mp3;
+    append_mp3_frames(mp3, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
+    append_mp3_frames(mp3, Mp3Frame::MPEG1_LAYER2, true, FRAMES);
+
+    const AudioStreamInfo info(16, 2, 44100);
+    const size_t all = 2 * FRAMES * 1152 * 2 * 2;
+    return check_mp3_stream(mp3, false, 0, false, info, all) &&
+           check_mp3_stream(mp3, true, 13, false, info, all) &&
+           check_mp3_stream(mp3, true, 417, false, info, all);
+#else
+    return true;  // micro-mp3 before 0.5.0 has no Layer II decoding
+#endif
+}
+
 static bool check_wav_tiny_transfer_buffer(uint8_t channels, bool url) {
     // A transfer buffer smaller than one WAV frame: micro-wav (>= 0.2.1) outputs whole frames
     // only and returns WAV_DECODER_WARNING_OUTPUT_TOO_SMALL for less, so the decoder must
@@ -3737,6 +3847,8 @@ static const TestCase TESTS[] = {
     {"wav_tiny_transfer_buffer", test_wav_tiny_transfer_buffer},
     {"mp3_clip", test_mp3_clip},
     {"opus_clip", test_opus_clip},
+    {"mp3_format_change_fails", test_mp3_format_change_fails},
+    {"mp3_layer_switch_continues", test_mp3_layer_switch_continues},
     {"play_url_small_ring_buffer", test_play_url_small_ring_buffer},
     {"play_url_persistent_ring_buffer_reuse", test_play_url_persistent_ring_buffer_reuse},
     {"play_url_extension_fallback", test_play_url_extension_fallback},
