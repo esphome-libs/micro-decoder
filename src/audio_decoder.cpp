@@ -181,11 +181,14 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
         size_t input_len = 0;
 
         if (this->source_mode_ == SourceMode::RING_BUFFER) {
-            // Use existing acquired data, or acquire new data from the ring buffer
+            // Use existing acquired data, or acquire new data from the ring buffer. While the
+            // codec may hold output, don't wait for input: an empty ring goes straight to the
+            // drain below, which would otherwise pay the full timeout for every buffer it fills.
             if (this->acquired_available_ == 0) {
                 this->release_acquired();
                 this->source_ring_buffer_->receive_acquire(
-                    &input_data, &input_len, this->max_acquire_size_, READ_TIMEOUT_MS);
+                    &input_data, &input_len, this->max_acquire_size_,
+                    this->output_may_be_pending_ ? 0 : READ_TIMEOUT_MS);
                 if (input_len > 0) {
                     this->acquired_data_ = input_data;
                     this->acquired_available_ = input_len;
@@ -283,10 +286,11 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
 // Codec dispatch
 // ============================================================================
 
+// [[maybe_unused]]: with no codec compiled in, the switch has only its default case
 AudioDecoder::FileDecoderState AudioDecoder::decode_codec(
-    const uint8_t* data, size_t len,
+    [[maybe_unused]] const uint8_t* data, [[maybe_unused]] size_t len,
     // cppcheck-suppress constParameterReference  // written by every codec; unused with none
-    size_t& bytes_consumed) {
+    [[maybe_unused]] size_t& bytes_consumed) {
     switch (this->file_type_) {
 #ifdef MICRO_DECODER_CODEC_FLAC
         case AudioFileType::FLAC:
@@ -499,8 +503,9 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_opus(const uint8_t* data, si
         }
     } else {
         // A call with no input after the end-of-stream page returns OGG_OPUS_INPUT_INVALID; it
-        // only checks for held-back output, and decode() takes it as finding none
-        if (len > 0) {
+        // only checks for held-back output, and decode() takes it as finding none. Any other
+        // error is real, such as a corrupt frame later in a packet being drained.
+        if (len > 0 || result != micro_opus::OGG_OPUS_INPUT_INVALID) {
             MD_LOGE(TAG, "Opus decoder error: %" PRId8, result);
         }
         return FileDecoderState::POTENTIALLY_FAILED;
