@@ -182,14 +182,14 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
         size_t input_len = 0;
 
         if (this->source_mode_ == SourceMode::RING_BUFFER) {
-            // Use existing acquired data, or acquire new data from the ring buffer. While the
-            // codec may hold output, don't wait for input: an empty ring goes straight to the
-            // drain below, which would otherwise pay the full timeout for every buffer it fills.
+            // Use existing acquired data, or acquire new data from the ring buffer. When an
+            // empty ring would go straight to the drain below, don't wait for input: the drain
+            // would otherwise pay the full timeout for every buffer it fills.
             if (this->acquired_available_ == 0) {
                 this->release_acquired();
                 this->source_ring_buffer_->receive_acquire(
                     &input_data, &input_len, this->max_acquire_size_,
-                    this->output_may_be_pending_ ? 0 : READ_TIMEOUT_MS);
+                    this->drain_ready(stop_gracefully) ? 0 : READ_TIMEOUT_MS);
                 if (input_len > 0) {
                     this->acquired_data_ = input_data;
                     this->acquired_available_ = input_len;
@@ -215,7 +215,7 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
         // With the input empty, a codec that may still hold part of a frame is called with no
         // input to output it. Otherwise there is nothing to do until more input arrives.
         const bool draining = (input_len == 0);
-        if (draining && !this->output_may_be_pending_) {
+        if (draining && !this->drain_ready(stop_gracefully)) {
             state = FileDecoderState::IDLE;
         } else {
             if (draining) {
@@ -286,6 +286,24 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
 // ============================================================================
 // Codec dispatch
 // ============================================================================
+
+// [[maybe_unused]]: only MP3 reads it
+bool AudioDecoder::drain_ready([[maybe_unused]] bool stop_gracefully) const {
+    if (!this->output_may_be_pending_) {
+        return false;
+    }
+#ifdef MICRO_DECODER_CODEC_MP3
+    // micro-mp3 takes a call with no input as the end of the stream: given one while a frame
+    // that would start a Layer I/II stream is still unconfirmed, it accepts that frame. A pause
+    // in the input would then lock onto a false header. So MP3 drains only once no more input
+    // is coming. It loses nothing by waiting: it always has room for a whole frame, so its
+    // output is never pending mid-stream.
+    if (this->file_type_ == AudioFileType::MP3) {
+        return stop_gracefully || this->source_mode_ == SourceMode::CONST_BUFFER;
+    }
+#endif
+    return true;
+}
 
 // [[maybe_unused]]: with no codec compiled in, the switch has only its default case
 AudioDecoder::FileDecoderState AudioDecoder::decode_codec(

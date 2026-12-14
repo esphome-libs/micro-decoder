@@ -171,6 +171,10 @@ private:
     FileDecoderState decode_wav(const uint8_t* data, size_t len, size_t& bytes_consumed);
 #endif
 
+    /// @brief Whether a call with no input should be made now to output what the codec holds
+    /// @param stop_gracefully True when no more input is coming (decode()'s argument).
+    bool drain_ready(bool stop_gracefully) const;
+
     /// @brief Runs one decode step of the active codec
     ///
     /// With len 0 the codec only outputs what it still holds of a frame it has already read.
