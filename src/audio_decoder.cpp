@@ -76,18 +76,14 @@ bool AudioDecoder::start(AudioFileType file_type) {
         case AudioFileType::FLAC:
             this->flac_decoder_ = std::make_unique<micro_flac::FLACDecoder>();
             this->flac_decoder_->set_crc_check_enabled(false);
-            this->free_buffer_required_ = this->output_buffer_.capacity();
             break;
 #endif
 
 #ifdef MICRO_DECODER_CODEC_MP3
         case AudioFileType::MP3:
             this->mp3_decoder_ = std::make_unique<micro_mp3::Mp3Decoder>();
-            this->free_buffer_required_ = micro_mp3::MP3_MIN_OUTPUT_BUFFER_BYTES;
-            if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-                if (!this->output_buffer_.allocate(this->free_buffer_required_)) {
-                    return false;
-                }
+            if (!this->ensure_output_capacity(micro_mp3::MP3_MIN_OUTPUT_BUFFER_BYTES)) {
+                return false;
             }
             break;
 #endif
@@ -95,14 +91,12 @@ bool AudioDecoder::start(AudioFileType file_type) {
 #ifdef MICRO_DECODER_CODEC_OPUS
         case AudioFileType::OPUS:
             this->opus_decoder_ = std::make_unique<micro_opus::OggOpusDecoder>();
-            this->free_buffer_required_ = this->output_buffer_.capacity();
             break;
 #endif
 
 #ifdef MICRO_DECODER_CODEC_VORBIS
         case AudioFileType::VORBIS:
             this->vorbis_decoder_ = std::make_unique<micro_vorbis::OggVorbisDecoder>();
-            this->free_buffer_required_ = this->output_buffer_.capacity();
             break;
 #endif
 
@@ -112,11 +106,8 @@ bool AudioDecoder::start(AudioFileType file_type) {
             // micro-wav (>= 0.2.1) needs room for one whole frame per call and returns
             // WAV_DECODER_WARNING_OUTPUT_TOO_SMALL otherwise; older releases need one sample. Its
             // largest frame is 32 channels of 4 bytes, 128 bytes, so this floor always holds one.
-            this->free_buffer_required_ = 1024;
-            if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-                if (!this->output_buffer_.allocate(this->free_buffer_required_)) {
-                    return false;
-                }
+            if (!this->ensure_output_capacity(1024)) {
+                return false;
             }
             break;
 #endif
@@ -160,19 +151,18 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully, DecoderListener* li
         return AudioDecoderState::FAILED;
     }
 
-    // Flush any decoded output first
-    this->flush_output(listener, timeout_ms);
-
     FileDecoderState state = FileDecoderState::MORE_TO_PROCESS;
     bool first_iteration = true;
     size_t bytes_consumed = 0;
     size_t prev_bytes_consumed = 0;
 
     while (state == FileDecoderState::MORE_TO_PROCESS) {
-        // Check if we have enough output space
-        if (this->output_buffer_.free() < this->free_buffer_required_) {
+        // Decode only into an empty buffer, flushing what's left first. A codec call that fails
+        // then never leaves audio queued behind it, so every failure path delivers all the
+        // audio decoded before it. Each codec grows the buffer to its minimum for one call.
+        if (this->output_buffer_.available() > 0) {
             this->flush_output(listener, timeout_ms);
-            if (this->output_buffer_.free() < this->free_buffer_required_) {
+            if (this->output_buffer_.available() > 0) {
                 break;
             }
         }
@@ -367,13 +357,10 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
             AudioStreamInfo(static_cast<uint8_t>(info.bits_per_sample()),
                             static_cast<uint8_t>(info.num_channels()), info.sample_rate());
 
-        this->free_buffer_required_ =
-            static_cast<size_t>(this->flac_decoder_->get_output_buffer_size_samples()) *
-            info.bytes_per_sample();
-        if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-            if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
-                return FileDecoderState::FAILED;
-            }
+        if (!this->ensure_output_capacity(
+                static_cast<size_t>(this->flac_decoder_->get_output_buffer_size_samples()) *
+                info.bytes_per_sample())) {
+            return FileDecoderState::FAILED;
         }
     } else if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
         return FileDecoderState::END_OF_FILE;
@@ -381,13 +368,10 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
         return FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
         const auto& info = this->flac_decoder_->get_stream_info();
-        this->free_buffer_required_ =
-            static_cast<size_t>(this->flac_decoder_->get_output_buffer_size_samples()) *
-            info.bytes_per_sample();
-        if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-            if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
-                return FileDecoderState::FAILED;
-            }
+        if (!this->ensure_output_capacity(
+                static_cast<size_t>(this->flac_decoder_->get_output_buffer_size_samples()) *
+                info.bytes_per_sample())) {
+            return FileDecoderState::FAILED;
         }
     } else if (!this->stream_info_.has_value()) {
         // Errors before HEADER_READY (container detection, metadata, the first-frame search of
@@ -473,8 +457,9 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
         const AudioStreamInfo info(this->mp3_decoder_->get_bit_depth(),
                                    this->mp3_decoder_->get_channels(),
                                    this->mp3_decoder_->get_sample_rate());
-        if (!this->stream_info_sent_ && this->output_buffer_.available() == 0) {
-            // Nothing has reached the listener yet, so it can still take the new format. A
+        if (!this->stream_info_sent_) {
+            // Nothing has reached the listener yet, so it can still take the new format: any
+            // audio decoded earlier was flushed, which sends the stream info first. A
             // stream joined mid-frame can start with junk that micro-mp3 accepts as a Layer III
             // header (it doesn't confirm those); when that false frame fails to decode, the real
             // stream's first header reports a change from a format nobody heard.
@@ -497,11 +482,8 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_mp3(const uint8_t* data, siz
         }
         return FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_mp3::MP3_OUTPUT_BUFFER_TOO_SMALL) {
-        this->free_buffer_required_ = micro_mp3::MP3_MIN_OUTPUT_BUFFER_BYTES;
-        if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-            if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
-                return FileDecoderState::FAILED;
-            }
+        if (!this->ensure_output_capacity(micro_mp3::MP3_MIN_OUTPUT_BUFFER_BYTES)) {
+            return FileDecoderState::FAILED;
         }
     } else if (result == micro_mp3::MP3_DECODE_ERROR) {
         // A corrupt frame: the decoder skips it and resyncs on the next frame header
@@ -555,12 +537,9 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_opus(const uint8_t* data, si
         // returns this again without end.
         const size_t frame_bytes =
             static_cast<size_t>(this->opus_decoder_->get_channels()) * sizeof(int16_t);
-        this->free_buffer_required_ =
-            std::max(this->opus_decoder_->get_required_output_buffer_size(), frame_bytes);
-        if (this->output_buffer_.capacity() < this->free_buffer_required_) {
-            if (!this->output_buffer_.reallocate(this->free_buffer_required_)) {
-                return FileDecoderState::FAILED;
-            }
+        if (!this->ensure_output_capacity(
+                std::max(this->opus_decoder_->get_required_output_buffer_size(), frame_bytes))) {
+            return FileDecoderState::FAILED;
         }
     } else {
         // A call with no input after the end-of-stream page returns OGG_OPUS_INPUT_INVALID; it
@@ -629,14 +608,8 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
 
 bool AudioDecoder::ensure_vorbis_frame_fits() {
     const auto& info = this->vorbis_decoder_->get_pcm_format();
-    const size_t frame_bytes = static_cast<size_t>(info.num_channels()) * info.bytes_per_sample();
-    if (this->output_buffer_.capacity() < frame_bytes &&
-        !this->output_buffer_.reallocate(frame_bytes)) {
-        return false;
-    }
-    // Decode only into an empty buffer, so each call outputs as much as possible
-    this->free_buffer_required_ = this->output_buffer_.capacity();
-    return true;
+    return this->ensure_output_capacity(static_cast<size_t>(info.num_channels()) *
+                                        info.bytes_per_sample());
 }
 #endif  // MICRO_DECODER_CODEC_VORBIS
 
@@ -683,6 +656,10 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_wav(const uint8_t* data, siz
 // ============================================================================
 // Output flushing
 // ============================================================================
+
+bool AudioDecoder::ensure_output_capacity(size_t bytes) {
+    return this->output_buffer_.capacity() >= bytes || this->output_buffer_.reallocate(bytes);
+}
 
 void AudioDecoder::flush_output(DecoderListener* listener, uint32_t timeout_ms) {
     if (listener == nullptr || this->output_buffer_.available() == 0) {

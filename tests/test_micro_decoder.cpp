@@ -1987,25 +1987,40 @@ static bool test_flac_corrupt_tail() {
     return true;
 }
 
-static bool test_flac_format_change_fails() {
-    // The listener can't be reconfigured mid-stream, so a frame in a new channel count fails
-    // the stream: micro-flac 0.4.x returns STREAM_INFO_CHANGED, the rest FRAME_MISMATCH.
-    // Treated as a frame error, FRAME_MISMATCH dropped every later frame and ended the
-    // stream as though it had finished. Every frame before the change must come out.
-    constexpr size_t FIRST_FRAMES = 4 * 1024;
+/// @brief Plays `stereo_frames` 1024-sample stereo FLAC frames followed by mono ones, and checks
+/// that the stream fails with every stereo sample delivered
+static bool check_flac_format_change(size_t stereo_frames, size_t transfer_buffer_size,
+                                     size_t max_consume) {
     std::vector<uint8_t> payload;
-    std::vector<uint8_t> flac = make_flac(2, FIRST_FRAMES, 1024, &payload);
+    std::vector<uint8_t> flac = make_flac(2, stereo_frames * 1024, 1024, &payload);
     std::vector<uint8_t> mono = make_flac(1, 8 * 1024, 1024);
     flac.insert(flac.end(), mono.begin() + 4 + 4 + 34, mono.end());  // mono frames only
 
+    DecoderConfig config;
+    config.transfer_buffer_size = transfer_buffer_size;
     CaptureListener listener;
-    DecoderSource src;
+    listener.max_consume = max_consume;
+    DecoderSource src(config);
     src.set_listener(&listener);
     CHECK(src.play_buffer(flac.data(), flac.size(), AudioFileType::FLAC));
     CHECK(pump_to_completion(src, listener));
     CHECK(listener.saw_state(DecoderState::FAILED));
+    CHECK_EQ(listener.pcm().size(), payload.size());
     CHECK(listener.pcm() == payload);
     return true;
+}
+
+static bool test_flac_format_change_fails() {
+    // The listener can't be reconfigured mid-stream, so a frame in a new channel count fails
+    // the stream: micro-flac 0.4.x returns STREAM_INFO_CHANGED, the rest FRAME_MISMATCH.
+    // Treated as a frame error, FRAME_MISMATCH dropped every later frame and ended the
+    // stream as though it had finished. Every frame before the change must come out, even
+    // when several fit in the transfer buffer (a stereo frame is 4 KiB), so the decoder must
+    // send each frame before decoding the next.
+    return check_flac_format_change(3, 8192, SIZE_MAX) &&
+           check_flac_format_change(4, 8192, SIZE_MAX) &&
+           check_flac_format_change(3, 64 * 1024, SIZE_MAX) &&
+           check_flac_format_change(3, 64 * 1024, 333);  // partial writes
 }
 
 // ============================================================================
@@ -2184,9 +2199,11 @@ static bool test_opus_clip() {
 
 static bool check_mp3_stream(const std::vector<uint8_t>& mp3, bool url, size_t chunk_size,
                              bool expect_failure, const AudioStreamInfo& info,
-                             size_t expect_pcm_bytes) {
+                             size_t expect_pcm_bytes, size_t transfer_buffer_size = 8192) {
+    DecoderConfig config;
+    config.transfer_buffer_size = transfer_buffer_size;
     CaptureListener listener;
-    DecoderSource src;
+    DecoderSource src(config);
     src.set_listener(&listener);
     TestHttpServer server;
     if (url) {
@@ -2247,11 +2264,24 @@ static bool test_mp3_format_change_fails() {
     append_mp3_frames(channel_change, Mp3Frame::MPEG1_LAYER3, true, FRAMES);
     append_mp3_frames(channel_change, Mp3Frame::MPEG1_LAYER3, false, FRAMES);
 
+    // One frame before the change. Nothing else is queued with it in a 64 KiB transfer
+    // buffer, so it must still reach the listener, stream info first, rather than be taken for
+    // a false frame whose format nobody heard.
+    std::vector<uint8_t> one_then_change;
+    append_mp3_frames(one_then_change, Mp3Frame::MPEG1_LAYER3, true, 1);
+    append_mp3_frames(one_then_change, Mp3Frame::MPEG2_LAYER3, true, FRAMES);
+
+    // A 64 KiB transfer buffer holds all the frames before the change (4608 bytes each), and
+    // they must all come out before the stream fails
+    constexpr size_t BIG = 64 * 1024;
     const AudioStreamInfo info(16, 2, 44100);
     return check_mp3_stream(rate_change, false, 0, true, info, FIRST_PART) &&
            check_mp3_stream(rate_change, true, 13, true, info, FIRST_PART) &&
            check_mp3_stream(channel_change, false, 0, true, info, FIRST_PART) &&
-           check_mp3_stream(channel_change, true, 13, true, info, FIRST_PART);
+           check_mp3_stream(channel_change, true, 13, true, info, FIRST_PART) &&
+           check_mp3_stream(rate_change, false, 0, true, info, FIRST_PART, BIG) &&
+           check_mp3_stream(channel_change, true, 13, true, info, FIRST_PART, BIG) &&
+           check_mp3_stream(one_then_change, false, 0, true, info, 1152 * 2 * 2, BIG);
 }
 
 static bool test_mp3_false_sync_takes_real_format() {
