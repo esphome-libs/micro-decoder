@@ -183,6 +183,10 @@ private:
     /// With len 0 the codec only outputs what it still holds of a frame it has already read.
     FileDecoderState decode_codec(const uint8_t* data, size_t len, size_t& bytes_consumed);
 
+    /// @brief Grows the output buffer to at least `bytes` if it is smaller
+    /// @return false if the reallocation fails
+    bool ensure_output_capacity(size_t bytes);
+
     /// @brief Transfers output PCM data to the listener
     void flush_output(DecoderListener* listener, uint32_t timeout_ms);
 
@@ -223,7 +227,6 @@ private:
     size_t acquired_available_{0};
     size_t const_data_length_{0};
     size_t const_data_pos_{0};
-    size_t free_buffer_required_{0};
     size_t max_acquire_size_{0};
 
     // ========================================
