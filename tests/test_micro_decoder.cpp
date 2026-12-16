@@ -1987,6 +1987,27 @@ static bool test_flac_corrupt_tail() {
     return true;
 }
 
+static bool test_flac_format_change_fails() {
+    // The listener can't be reconfigured mid-stream, so a frame in a new channel count fails
+    // the stream: micro-flac 0.4.x returns STREAM_INFO_CHANGED, the rest FRAME_MISMATCH.
+    // Treated as a frame error, FRAME_MISMATCH dropped every later frame and ended the
+    // stream as though it had finished. Every frame before the change must come out.
+    constexpr size_t FIRST_FRAMES = 4 * 1024;
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> flac = make_flac(2, FIRST_FRAMES, 1024, &payload);
+    std::vector<uint8_t> mono = make_flac(1, 8 * 1024, 1024);
+    flac.insert(flac.end(), mono.begin() + 4 + 4 + 34, mono.end());  // mono frames only
+
+    CaptureListener listener;
+    DecoderSource src;
+    src.set_listener(&listener);
+    CHECK(src.play_buffer(flac.data(), flac.size(), AudioFileType::FLAC));
+    CHECK(pump_to_completion(src, listener));
+    CHECK(listener.saw_state(DecoderState::FAILED));
+    CHECK(listener.pcm() == payload);
+    return true;
+}
+
 // ============================================================================
 // Encoded clips
 //
@@ -4003,6 +4024,7 @@ static const TestCase TESTS[] = {
     {"flac_header_error_fails_at_once", test_flac_header_error_fails_at_once},
     {"flac_recovers_after_corrupt_frame", test_flac_recovers_after_corrupt_frame},
     {"flac_corrupt_tail", test_flac_corrupt_tail},
+    {"flac_format_change_fails", test_flac_format_change_fails},
     {"wav_tiny_transfer_buffer", test_wav_tiny_transfer_buffer},
     {"mp3_clip", test_mp3_clip},
     {"opus_clip", test_opus_clip},

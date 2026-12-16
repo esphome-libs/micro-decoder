@@ -407,9 +407,6 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
             case micro_flac::FLAC_DECODER_ERROR_BAD_SAMPLE_RATE:
             case micro_flac::FLAC_DECODER_ERROR_BLOCK_SIZE_NOT_DIVISIBLE_RICE:
             case micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH:
-            // Only micro-flac before 0.4.0 returns this: a frame header whose format
-            // differs from STREAMINFO's, most likely a damaged one since CRCs aren't checked
-            case micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH:
             case micro_flac::FLAC_DECODER_ERROR_RESERVED_CHANNEL_ASSIGNMENT:
             case micro_flac::FLAC_DECODER_ERROR_RESERVED_RESIDUAL_CODING_METHOD:
             case micro_flac::FLAC_DECODER_ERROR_RESERVED_SUBFRAME_TYPE:
@@ -417,12 +414,21 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_flac(const uint8_t* data, si
                 // Debug only: a resync through garbage hits this every few bytes
                 MD_LOGD(TAG, "FLAC frame error, resyncing: %d", static_cast<int>(result));
                 return FileDecoderState::POTENTIALLY_FAILED;
+            // A frame header in a format other than the stream's. The listener can't be
+            // reconfigured mid-stream, so stop at the first one: as a resync, every frame in
+            // the new format is dropped and the stream can end as though it had finished.
+            // From micro-flac 0.5.0 the header has passed its CRC-8, so it is almost always a
+            // real change (or a STREAMINFO stating the wrong format). Before 0.4.0 there is no
+            // such check, so a damaged header or a false sync met while resyncing through
+            // corrupt data ends the stream too. micro-flac 0.4.x returns STREAM_INFO_CHANGED
+            // instead, handled below (older releases lack the code).
+            case micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH:
+                MD_LOGE(TAG, "FLAC frame format differs from the stream's");
+                return FileDecoderState::FAILED;
             default:
                 // Not recoverable here: Ogg demux errors latch, a failed allocation fails again
-                // on every frame, the rest are caller or internal errors. A mid-stream format
-                // change (micro-flac >= 0.4.0) is recoverable in the codec, but this layer has
-                // no way to reconfigure the listener, so it stops rather than output the new
-                // format's samples as the old one's.
+                // on every frame, the rest are caller or internal errors. That includes a
+                // mid-stream format change from micro-flac 0.4.x (STREAM_INFO_CHANGED).
                 MD_LOGE(TAG, "FLAC decoder failed: %d", static_cast<int>(result));
                 return FileDecoderState::FAILED;
         }
