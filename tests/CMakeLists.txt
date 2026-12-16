@@ -145,6 +145,7 @@ set(DECODER_TESTS
     flac_header_error_fails_at_once
     flac_recovers_after_corrupt_frame
     flac_corrupt_tail
+    flac_format_change_fails
     wav_tiny_transfer_buffer
     mp3_clip
     opus_clip

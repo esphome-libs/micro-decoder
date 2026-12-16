@@ -83,7 +83,7 @@ function(micro_decoder_configure_host TARGET_LIB SOURCE_DIR)
     # oldest releases idf_component.yml allows. The defaults are the latest it
     # allows.
     # =========================================================================
-    set(MICRO_DECODER_FLAC_TAG v0.4.0 CACHE STRING "micro-flac release tag to build against")
+    set(MICRO_DECODER_FLAC_TAG v0.5.0 CACHE STRING "micro-flac release tag to build against")
     set(MICRO_DECODER_MP3_TAG  v0.5.1 CACHE STRING "micro-mp3 release tag to build against")
     set(MICRO_DECODER_OPUS_TAG v0.5.1 CACHE STRING "micro-opus release tag to build against")
     set(MICRO_DECODER_VORBIS_TAG v0.2.1 CACHE STRING "micro-vorbis release tag to build against")
