@@ -76,10 +76,12 @@ bool AudioDecoder::start(AudioFileType file_type) {
     this->end_of_file_ = false;
     this->output_may_be_pending_ = false;
     this->potentially_failed_count_ = 0;
+#ifdef MICRO_DECODER_CODEC_VORBIS
     this->vorbis_bytes_after_link_ = 0;
     this->vorbis_next_link_head_len_ = 0;
     this->vorbis_between_links_ = false;
     this->vorbis_skipping_trailing_data_ = false;
+#endif
     this->acquired_data_ = nullptr;
     this->acquired_available_ = 0;
     switch (file_type) {
@@ -583,6 +585,16 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
         // the caller can reconnect.
         bytes_consumed = len;
         this->vorbis_bytes_after_link_ += len;
+        // When the codec failed, the start of the data may have been too short to say whether
+        // it is another Vorbis link. Keep looking as more arrives, so how the input was split
+        // never decides that.
+        if (this->vorbis_next_link_head_len_ < sizeof(this->vorbis_next_link_head_)) {
+            this->keep_vorbis_next_link_head(data, len);
+            if (this->vorbis_next_link_is_vorbis()) {
+                MD_LOGE(TAG, "Vorbis decoder failed starting the next chained stream");
+                return FileDecoderState::FAILED;
+            }
+        }
         return this->check_vorbis_trailing_limit();
     }
 
@@ -662,24 +674,24 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
             return FileDecoderState::FAILED;
         }
         this->vorbis_between_links_ = false;
+        // micro-vorbis's error latches, so it isn't called again: the rest of this input is
+        // skipped now, and any later input above.
+        bytes_consumed = len;
+        this->vorbis_bytes_after_link_ += len - codec_consumed;
+        this->keep_vorbis_next_link_head(data + codec_consumed, len - codec_consumed);
         // Another Vorbis link that micro-vorbis can't set up fails, as it would at the start
         // of the playback; skipping it would drop it silently. micro-vorbis reports some
         // allocation failures while unpacking a setup header as invalid input, so this is
         // also how running out of memory there ends. The link's first page holds its
-        // identification header, so the bytes kept since the last link ended, with whatever
-        // input is left, say what it is.
-        this->keep_vorbis_next_link_head(data + codec_consumed, len - codec_consumed);
-        if (detect_audio_file_type_from_content(this->vorbis_next_link_head_,
-                                                this->vorbis_next_link_head_len_) ==
-            AudioFileType::VORBIS) {
+        // identification header, so the bytes kept since the last link ended say what it is.
+        if (this->vorbis_next_link_is_vorbis()) {
             MD_LOGE(TAG, "Vorbis decoder failed starting the next chained stream: %d",
                     static_cast<int>(result));
             return FileDecoderState::FAILED;
         }
-        // Whatever follows a finished link isn't another Vorbis stream: a tag, junk, or
-        // another codec. Every link before it played in full, so skip the rest of the input
-        // (see above) and end with it, rather than fail. micro-vorbis's error latches, so it
-        // isn't called again.
+        // Whatever follows a finished link isn't another Vorbis stream, as far as its start
+        // shows: a tag, junk, or another codec. Every link before it played in full, so skip
+        // the rest of the input (see above) and end with it, rather than fail.
         MD_LOGW(TAG, "Data after the Vorbis stream isn't another stream: %d",
                 static_cast<int>(result));
         this->vorbis_skipping_trailing_data_ = true;
@@ -699,6 +711,12 @@ AudioDecoder::FileDecoderState AudioDecoder::check_vorbis_trailing_limit() const
         return FileDecoderState::FAILED;
     }
     return FileDecoderState::MORE_TO_PROCESS;
+}
+
+bool AudioDecoder::vorbis_next_link_is_vorbis() const {
+    return detect_audio_file_type_from_content(this->vorbis_next_link_head_,
+                                               this->vorbis_next_link_head_len_) ==
+           AudioFileType::VORBIS;
 }
 
 void AudioDecoder::keep_vorbis_next_link_head(const uint8_t* data, size_t len) {
