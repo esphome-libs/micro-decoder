@@ -2273,8 +2273,7 @@ static std::vector<uint8_t> ogg_vorbis_link(const std::vector<uint8_t>& ogg, uin
     if (corrupt_setup) {
         static const uint8_t SETUP[] = {0x05, 'v', 'o', 'r', 'b', 'i', 's'};
         const size_t at = static_cast<size_t>(
-            std::search(out.begin(), out.end(), std::begin(SETUP), std::end(SETUP)) -
-            out.begin());
+            std::search(out.begin(), out.end(), std::begin(SETUP), std::end(SETUP)) - out.begin());
         if (at + 11 > out.size()) {
             return {};
         }
