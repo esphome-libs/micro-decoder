@@ -228,6 +228,7 @@ private:
     size_t const_data_length_{0};
     size_t const_data_pos_{0};
     size_t max_acquire_size_{0};
+    size_t vorbis_trailing_bytes_{0};  // Vorbis: bytes skipped after the last link
 
     // ========================================
     // 32-bit fields
@@ -252,6 +253,12 @@ private:
     // nothing behind.
     bool output_may_be_pending_{false};
     bool stream_info_sent_{false};
+    // Vorbis: a chained stream's link has ended and the decoder was reset for the next one,
+    // whose headers haven't been read yet. An error now means the data isn't another link.
+    bool vorbis_between_links_{false};
+    // Vorbis: the data after a finished link wasn't another one; the rest of the input is
+    // skipped rather than decoded
+    bool vorbis_skipping_trailing_data_{false};
 };
 
 }  // namespace micro_decoder

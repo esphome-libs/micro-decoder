@@ -150,6 +150,9 @@ set(DECODER_TESTS
     mp3_clip
     opus_clip
     vorbis_clip
+    vorbis_chained
+    vorbis_chained_format_change_fails
+    vorbis_trailing_data_limit
     mp3_format_change_fails
     mp3_false_sync_takes_real_format
     mp3_layer_switch_continues
