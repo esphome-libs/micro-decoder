@@ -2264,10 +2264,21 @@ static uint32_t ogg_crc32(const uint8_t* data, size_t len) {
 
 // Copy of an Ogg Vorbis stream as another link of a chained stream: every page gets the serial
 // number serial and a recomputed CRC. A nonzero sample_rate replaces the rate in the
-// identification header, which decoding never reads, so the link still decodes.
+// identification header, which decoding never reads, so the link still decodes. corrupt_setup
+// breaks the first codebook's sync pattern in the setup header, so the link is still a valid Ogg
+// Vorbis stream to look at but micro-vorbis can't set it up.
 static std::vector<uint8_t> ogg_vorbis_link(const std::vector<uint8_t>& ogg, uint32_t serial,
-                                            uint32_t sample_rate = 0) {
+                                            uint32_t sample_rate = 0, bool corrupt_setup = false) {
     std::vector<uint8_t> out = ogg;
+    if (corrupt_setup) {
+        static const uint8_t SETUP[] = {0x05, 'v', 'o', 'r', 'b', 'i', 's'};
+        auto it = std::search(out.begin(), out.end(), std::begin(SETUP), std::end(SETUP));
+        if (it == out.end() || out.end() - it < 11) {
+            return {};
+        }
+        // Packet type and "vorbis" (7), codebook count (1), then the sync "BCV" (3)
+        std::fill(it + 8, it + 11, 0);
+    }
     size_t pos = 0;
     bool first_page = true;
     while (pos + 27 <= out.size() && std::memcmp(&out[pos], "OggS", 4) == 0) {
@@ -2403,6 +2414,62 @@ static bool test_vorbis_chained_format_change_fails() {
     return check_vorbis_fails(ogg, reference, false) && check_vorbis_fails(ogg, reference, true);
 }
 
+static bool test_vorbis_failed_next_link_fails() {
+    // Data after a link that is another Vorbis stream, but one micro-vorbis can't set up, fails
+    // the playback rather than being skipped as trailing data: it would otherwise finish with the
+    // link silently dropped. micro-vorbis reports some allocation failures while unpacking the
+    // setup header as invalid input too, so this is also how running out of memory there ends.
+    std::vector<uint8_t> clip = read_clip("clip.ogg");
+    std::vector<uint8_t> reference = reference_vorbis(clip);
+    CHECK(!reference.empty());
+    std::vector<uint8_t> broken = ogg_vorbis_link(clip, 0x22222222u, 0, true);
+    CHECK(broken.size() > 8192);
+    // Its headers and a little audio: well under the 64 KiB of trailing data that fails anyway
+    std::vector<uint8_t> ogg = clip;
+    ogg.insert(ogg.end(), broken.begin(), broken.begin() + 8192);
+    return check_vorbis_fails(ogg, reference, false) && check_vorbis_fails(ogg, reference, true);
+}
+
+// Decodes a clip and then junk_bytes of junk from a ring buffer, the junk's first byte written
+// on its own, and reports how the playback ended
+static bool decode_vorbis_with_split_junk(const std::vector<uint8_t>& clip, size_t junk_bytes,
+                                          AudioDecoderState& end_state) {
+    RingBuffer rb;
+    CHECK(rb.create(256 * 1024));
+    auto write = [&](const uint8_t* data, size_t len) {
+        uint8_t* dest = nullptr;
+        size_t space = 0;
+        rb.write_acquire(&dest, &space, len, 0);
+        if (space != len) {
+            return false;
+        }
+        std::memcpy(dest, data, len);
+        rb.write_commit(len);
+        return true;
+    };
+
+    CaptureListener listener;
+    AudioDecoder decoder(8192);
+    decoder.set_source(&rb);
+    CHECK(decoder.start(AudioFileType::VORBIS));
+    CHECK(write(clip.data(), clip.size()));
+    const uint8_t first = 0x5A;
+    CHECK(write(&first, 1));
+    // Decode the whole clip and take the lone junk byte before the rest arrives
+    for (int i = 0; i < 1000 && rb.available() > 0; i++) {
+        CHECK(decoder.decode(false, &listener, 0) == AudioDecoderState::DECODING);
+    }
+    CHECK_EQ(rb.available(), 0u);
+    std::vector<uint8_t> rest(junk_bytes - 1, 0x5A);
+    CHECK(write(rest.data(), rest.size()));
+
+    end_state = AudioDecoderState::DECODING;
+    for (int i = 0; i < 1000 && end_state == AudioDecoderState::DECODING; i++) {
+        end_state = decoder.decode(true, &listener, 0);
+    }
+    return true;
+}
+
 static bool test_vorbis_trailing_data_limit() {
     // Data after the last link that isn't another one is skipped, not decoded, up to 64 KiB.
     // More fails the playback once every link's audio is out. A stream that keeps sending such
@@ -2414,9 +2481,18 @@ static bool test_vorbis_trailing_data_limit() {
     std::vector<uint8_t> long_tail = clip;
     long_tail.insert(long_tail.end(), 70 * 1024, 0x5A);
     const std::vector<uint8_t> junk(1000, 0x5A);
-    return check_vorbis_fails(long_tail, reference, false) &&
-           check_vorbis_fails(long_tail, reference, true) &&
-           check_vorbis_fails(clip, reference, true, junk);
+    CHECK(check_vorbis_fails(long_tail, reference, false) &&
+          check_vorbis_fails(long_tail, reference, true) &&
+          check_vorbis_fails(clip, reference, true, junk));
+
+    // The limit counts every byte after the link's end, however the input arrives: bytes
+    // micro-vorbis took before reporting the error count too
+    AudioDecoderState end_state = AudioDecoderState::DECODING;
+    CHECK(decode_vorbis_with_split_junk(clip, 64 * 1024, end_state));
+    CHECK(end_state == AudioDecoderState::FINISHED);
+    CHECK(decode_vorbis_with_split_junk(clip, 64 * 1024 + 1, end_state));
+    CHECK(end_state == AudioDecoderState::FAILED);
+    return true;
 }
 
 static bool test_mp3_format_change_fails() {
@@ -4230,6 +4306,7 @@ static const TestCase TESTS[] = {
     {"vorbis_clip", test_vorbis_clip},
     {"vorbis_chained", test_vorbis_chained},
     {"vorbis_chained_format_change_fails", test_vorbis_chained_format_change_fails},
+    {"vorbis_failed_next_link_fails", test_vorbis_failed_next_link_fails},
     {"vorbis_trailing_data_limit", test_vorbis_trailing_data_limit},
     {"mp3_format_change_fails", test_mp3_format_change_fails},
     {"mp3_false_sync_takes_real_format", test_mp3_false_sync_takes_real_format},

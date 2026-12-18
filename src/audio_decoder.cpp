@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 
 namespace micro_decoder {
 
@@ -75,7 +76,8 @@ bool AudioDecoder::start(AudioFileType file_type) {
     this->end_of_file_ = false;
     this->output_may_be_pending_ = false;
     this->potentially_failed_count_ = 0;
-    this->vorbis_trailing_bytes_ = 0;
+    this->vorbis_bytes_after_link_ = 0;
+    this->vorbis_next_link_head_len_ = 0;
     this->vorbis_between_links_ = false;
     this->vorbis_skipping_trailing_data_ = false;
     this->acquired_data_ = nullptr;
@@ -580,13 +582,8 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
         // such as an internet radio station whose next track doesn't parse, fails instead so
         // the caller can reconnect.
         bytes_consumed = len;
-        this->vorbis_trailing_bytes_ += len;
-        if (this->vorbis_trailing_bytes_ > MAX_VORBIS_TRAILING_BYTES) {
-            MD_LOGE(TAG, "More than %lu bytes after the Vorbis stream",
-                    static_cast<unsigned long>(MAX_VORBIS_TRAILING_BYTES));
-            return FileDecoderState::FAILED;
-        }
-        return FileDecoderState::MORE_TO_PROCESS;
+        this->vorbis_bytes_after_link_ += len;
+        return this->check_vorbis_trailing_limit();
     }
 
     size_t codec_consumed = 0;
@@ -598,6 +595,14 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
 
     bytes_consumed = codec_consumed;
 
+    if (this->vorbis_between_links_) {
+        // Count every byte after a link's end, however the input arrives, so the trailing-data
+        // limit doesn't depend on how it was split: micro-vorbis may take some before it
+        // reports an error. Keep the first ones to tell another Vorbis link from other data.
+        this->vorbis_bytes_after_link_ += codec_consumed;
+        this->keep_vorbis_next_link_head(data, codec_consumed);
+    }
+
     if (result == micro_vorbis::OGG_VORBIS_DECODER_SUCCESS) {
         // microVorbis reports bytes_decoded in bytes (all channels), not samples.
         if (bytes_decoded > 0 && this->stream_info_.has_value()) {
@@ -606,6 +611,8 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
         }
     } else if (result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
         this->vorbis_between_links_ = false;
+        this->vorbis_bytes_after_link_ = 0;
+        this->vorbis_next_link_head_len_ = 0;
         const auto& pcm_format = this->vorbis_decoder_->get_pcm_format();
         const AudioStreamInfo info(static_cast<uint8_t>(pcm_format.bits_per_sample()),
                                    static_cast<uint8_t>(pcm_format.num_channels()),
@@ -636,6 +643,8 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
         // from there. With no more input, the playback ends as for MP3, when the input runs out.
         this->vorbis_decoder_->reset();
         this->vorbis_between_links_ = true;
+        this->vorbis_bytes_after_link_ = 0;
+        this->vorbis_next_link_head_len_ = 0;
         return FileDecoderState::MORE_TO_PROCESS;
     } else if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA) {
         return FileDecoderState::MORE_TO_PROCESS;
@@ -652,22 +661,53 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_vorbis(const uint8_t* data, 
             MD_LOGE(TAG, "Vorbis decoder out of memory starting the next chained stream");
             return FileDecoderState::FAILED;
         }
-        // Whatever follows a finished link isn't another one: a tag, junk, or a stream
-        // micro-vorbis can't take. Every link before it played in full, so skip the rest of
-        // the input (see above) and end with it, rather than fail. micro-vorbis's error
-        // latches, so it isn't called again.
+        this->vorbis_between_links_ = false;
+        // Another Vorbis link that micro-vorbis can't set up fails, as it would at the start
+        // of the playback; skipping it would drop it silently. micro-vorbis reports some
+        // allocation failures while unpacking a setup header as invalid input, so this is
+        // also how running out of memory there ends. The link's first page holds its
+        // identification header, so the bytes kept since the last link ended, with whatever
+        // input is left, say what it is.
+        this->keep_vorbis_next_link_head(data + codec_consumed, len - codec_consumed);
+        if (detect_audio_file_type_from_content(this->vorbis_next_link_head_,
+                                                this->vorbis_next_link_head_len_) ==
+            AudioFileType::VORBIS) {
+            MD_LOGE(TAG, "Vorbis decoder failed starting the next chained stream: %d",
+                    static_cast<int>(result));
+            return FileDecoderState::FAILED;
+        }
+        // Whatever follows a finished link isn't another Vorbis stream: a tag, junk, or
+        // another codec. Every link before it played in full, so skip the rest of the input
+        // (see above) and end with it, rather than fail. micro-vorbis's error latches, so it
+        // isn't called again.
         MD_LOGW(TAG, "Data after the Vorbis stream isn't another stream: %d",
                 static_cast<int>(result));
-        this->vorbis_between_links_ = false;
         this->vorbis_skipping_trailing_data_ = true;
-        this->vorbis_trailing_bytes_ = codec_consumed;
-        return FileDecoderState::MORE_TO_PROCESS;
+        return this->check_vorbis_trailing_limit();
     } else {
         MD_LOGE(TAG, "Vorbis decoder error: %d", static_cast<int>(result));
         return FileDecoderState::POTENTIALLY_FAILED;
     }
 
     return FileDecoderState::MORE_TO_PROCESS;
+}
+
+AudioDecoder::FileDecoderState AudioDecoder::check_vorbis_trailing_limit() const {
+    if (this->vorbis_bytes_after_link_ > MAX_VORBIS_TRAILING_BYTES) {
+        MD_LOGE(TAG, "More than %lu bytes after the Vorbis stream",
+                static_cast<unsigned long>(MAX_VORBIS_TRAILING_BYTES));
+        return FileDecoderState::FAILED;
+    }
+    return FileDecoderState::MORE_TO_PROCESS;
+}
+
+void AudioDecoder::keep_vorbis_next_link_head(const uint8_t* data, size_t len) {
+    const size_t n =
+        std::min(len, sizeof(this->vorbis_next_link_head_) - this->vorbis_next_link_head_len_);
+    if (n > 0) {
+        std::memcpy(this->vorbis_next_link_head_ + this->vorbis_next_link_head_len_, data, n);
+        this->vorbis_next_link_head_len_ += n;
+    }
 }
 
 bool AudioDecoder::ensure_vorbis_frame_fits() {

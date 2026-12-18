@@ -165,6 +165,11 @@ private:
 #ifdef MICRO_DECODER_CODEC_VORBIS
     /// @brief Decodes one iteration of Vorbis data
     FileDecoderState decode_vorbis(const uint8_t* data, size_t len, size_t& bytes_consumed);
+    /// @brief Fails once more than the allowed data has followed the last Vorbis link
+    FileDecoderState check_vorbis_trailing_limit() const;
+    /// @brief Keeps the start of the data after a Vorbis link, up to
+    /// DETECT_CONTENT_RECOMMENDED_BYTES, to tell another Vorbis link from other data
+    void keep_vorbis_next_link_head(const uint8_t* data, size_t len);
     /// @brief Grows the output buffer to one frame of the Vorbis stream's PCM if it is smaller
     /// @return false if the reallocation fails
     bool ensure_vorbis_frame_fits();
@@ -228,7 +233,9 @@ private:
     size_t const_data_length_{0};
     size_t const_data_pos_{0};
     size_t max_acquire_size_{0};
-    size_t vorbis_trailing_bytes_{0};  // Vorbis: bytes skipped after the last link
+    // Vorbis: bytes read since the last link ended, until the next one's headers parse
+    size_t vorbis_bytes_after_link_{0};
+    size_t vorbis_next_link_head_len_{0};  // Vorbis: bytes in vorbis_next_link_head_
 
     // ========================================
     // 32-bit fields
@@ -240,6 +247,8 @@ private:
     // ========================================
     AudioFileType file_type_{AudioFileType::NONE};
     SourceMode source_mode_{SourceMode::NONE};
+    // Vorbis: the first bytes after the last link ended
+    uint8_t vorbis_next_link_head_[DETECT_CONTENT_RECOMMENDED_BYTES]{};
 
     // ========================================
     // bool fields
