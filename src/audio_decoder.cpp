@@ -30,7 +30,7 @@ static constexpr uint32_t READ_TIMEOUT_MS = 20;
 #ifdef MICRO_DECODER_CODEC_VORBIS
 // Data after a Vorbis stream that isn't another chained link: skipped up to this much (more
 // than any file's trailing tags), then the playback fails
-static constexpr size_t MAX_VORBIS_TRAILING_BYTES = 64 * 1024;
+static constexpr size_t MAX_VORBIS_TRAILING_BYTES = static_cast<size_t>(64) * 1024;
 #endif
 
 // ============================================================================

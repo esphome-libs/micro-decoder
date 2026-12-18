@@ -2272,12 +2272,16 @@ static std::vector<uint8_t> ogg_vorbis_link(const std::vector<uint8_t>& ogg, uin
     std::vector<uint8_t> out = ogg;
     if (corrupt_setup) {
         static const uint8_t SETUP[] = {0x05, 'v', 'o', 'r', 'b', 'i', 's'};
-        auto it = std::search(out.begin(), out.end(), std::begin(SETUP), std::end(SETUP));
-        if (it == out.end() || out.end() - it < 11) {
+        const size_t at = static_cast<size_t>(
+            std::search(out.begin(), out.end(), std::begin(SETUP), std::end(SETUP)) -
+            out.begin());
+        if (at + 11 > out.size()) {
             return {};
         }
         // Packet type and "vorbis" (7), codebook count (1), then the sync "BCV" (3)
-        std::fill(it + 8, it + 11, 0);
+        for (size_t i = at + 8; i < at + 11; ++i) {
+            out[i] = 0;
+        }
     }
     size_t pos = 0;
     bool first_page = true;
