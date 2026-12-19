@@ -78,7 +78,7 @@ if(ESP_IDF_BUILD)
 # ==============================================================================
 
 else()
-    project(micro_decoder VERSION 0.5.1 LANGUAGES CXX)
+    project(micro_decoder VERSION 0.6.0 LANGUAGES CXX)
 
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
