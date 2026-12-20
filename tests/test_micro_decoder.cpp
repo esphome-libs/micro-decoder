@@ -83,6 +83,7 @@ extern "C" size_t __sanitizer_get_current_allocated_bytes();
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <set>
 #include <string>
@@ -2030,8 +2031,8 @@ static bool test_flac_format_change_fails() {
 // reference decode made by calling the codec directly with a whole-frame output buffer.
 // ============================================================================
 
-static std::vector<uint8_t> read_clip(const char* name) {
-    std::string path = std::string(MD_TEST_CLIPS_DIR) + "/" + name;
+static std::vector<uint8_t> read_clip(const char* name, const char* dir = MD_TEST_CLIPS_DIR) {
+    std::string path = std::string(dir) + "/" + name;
     std::vector<uint8_t> data;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
@@ -2174,25 +2175,37 @@ static bool test_mp3_clip() {
            check_clip(mp3, reference, AudioFileType::MP3, "audio/mpeg", info, 16, true);
 }
 
-static bool test_opus_clip() {
-    std::vector<uint8_t> opus = read_clip("clip.opus");
+// Decodes an Opus clip into transfer buffers of each size, from a buffer and from a URL
+static bool check_opus_clip(const char* name, const char* dir,
+                            std::initializer_list<size_t> transfer_buffer_sizes) {
+    std::vector<uint8_t> opus = read_clip(name, dir);
     std::vector<uint8_t> reference = reference_opus(opus);
     const AudioStreamInfo info(16, 1, 48000);
     const char* type = "audio/ogg; codecs=opus";
-    return check_clip(opus, reference, AudioFileType::OPUS, type, info, 8192, false) &&
-           check_clip(opus, reference, AudioFileType::OPUS, type, info, 8192, true)
+    for (size_t size : transfer_buffer_sizes) {
+        CHECK(check_clip(opus, reference, AudioFileType::OPUS, type, info, size, false));
+        CHECK(check_clip(opus, reference, AudioFileType::OPUS, type, info, size, true));
+    }
+    return true;
+}
+
+static bool test_opus_clip() {
+    // The clips are mono, so 20 ms is 1920 bytes. clip.opus has 20 ms packets; the others have
+    // 60 ms ones, three 20 ms CELT frames or one 60 ms SILK frame (5760 bytes), which every
+    // release decodes whole into the default buffer
+    return check_opus_clip("clip.opus", MD_TEST_CLIPS_DIR, {8192}) &&
+           check_opus_clip("clip_celt_60ms.opus", MD_TEST_DATA_DIR, {8192}) &&
+           check_opus_clip("clip_silk_60ms.opus", MD_TEST_DATA_DIR, {8192})
 #ifdef MD_TEST_OPUS_SPLITS_PACKETS
-           // The clip is mono, so a 20 ms packet is 1920 bytes and a 500-byte transfer buffer
-           // leaves part of every packet pending in micro-opus. The last packet is trimmed to
-           // 6.5 ms, 624 bytes: still more than fits, so its end is lost unless the decoder
-           // drains it after the input runs out. (Older releases drop the first packet that
-           // doesn't fit, and the decoder grows the buffer.)
-           && check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, false) &&
-           check_clip(opus, reference, AudioFileType::OPUS, type, info, 500, true) &&
-           // Less than one frame: micro-opus reports it before the first audio packet, when it
-           // can't yet say how much it needs, and the decoder must grow to one frame rather
-           // than call it again forever
-           check_clip(opus, reference, AudioFileType::OPUS, type, info, 1, false)
+           // Smaller buffers split a packet over several calls, so the end of the last one is
+           // lost unless the decoder drains it after the input runs out. micro-opus 0.5.x
+           // takes any buffer of one sample per channel; 0.6.0 asks for 20 ms (SILK's 60 ms
+           // frame in 20 ms parts), and the decoder must grow the buffer to it rather than
+           // call it again forever. Older releases, which drop a packet that doesn't fit,
+           // skip these.
+           && check_opus_clip("clip.opus", MD_TEST_CLIPS_DIR, {1, 500}) &&
+           check_opus_clip("clip_celt_60ms.opus", MD_TEST_DATA_DIR, {1, 500, 1920}) &&
+           check_opus_clip("clip_silk_60ms.opus", MD_TEST_DATA_DIR, {1, 500, 1920})
 #endif
         ;
 }
