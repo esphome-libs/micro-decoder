@@ -292,14 +292,15 @@ struct DecoderConfig {
     size_t ring_buffer_size{static_cast<size_t>(48) * 1024};  // NOLINT(readability-magic-numbers)
 
     /// @brief Size of the decoder's output staging buffer in bytes
-    /// The decoder grows it if a codec needs more room for one call: a whole frame for FLAC
-    /// and MP3, a whole packet for Opus with more than two channels, and only one sample per
-    /// channel for other Opus and for Vorbis, which split a packet that doesn't fit over
-    /// several calls. It decodes only into an empty buffer, so each on_audio_write() carries
-    /// at most one call's output: one FLAC or MP3 frame, one Opus or Vorbis packet or the part
-    /// of one that fits, or up to the buffer's size of WAV. Also caps how many encoded bytes
-    /// the decoder takes from the ring buffer at once. The reader keeps no staging buffer of
-    /// its own: it hands ring buffer storage straight to the HTTP client.
+    /// The decoder grows it if a codec needs more room for one call: to a whole frame for FLAC
+    /// and MP3; for Opus, to 20 ms, or to a whole packet with more than two channels or with
+    /// micro-opus before 0.5.0; and to one sample per channel for Vorbis. Opus (from micro-opus
+    /// 0.5.0) and Vorbis split a packet that doesn't fit over several calls. It decodes only
+    /// into an empty buffer, so each on_audio_write() carries at most one call's output: one FLAC
+    /// or MP3 frame, one Opus or Vorbis packet or the part of one that fits, or up to the buffer's
+    /// size of WAV. Also caps how many encoded bytes the decoder takes from the ring buffer at
+    /// once. The reader keeps no staging buffer of its own: it hands ring buffer storage straight
+    /// to the HTTP client.
     size_t transfer_buffer_size{8192};  // NOLINT(readability-magic-numbers)
 
     /// @brief Timeout for one connect and header-fetch attempt, in milliseconds

@@ -92,6 +92,9 @@ endif()
 # Encoded clips the codec tests decode: the decode benchmark's, so they aren't stored twice
 target_compile_definitions(test_micro_decoder PRIVATE
     MD_TEST_CLIPS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../examples/decode_benchmark/main")
+# Clips only the tests use
+target_compile_definitions(test_micro_decoder PRIVATE
+    MD_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 target_compile_options(test_micro_decoder PRIVATE
     -Wall
     -Wextra

@@ -42,3 +42,4 @@ files:
     - "examples/**"
     - "host_examples/**"
     - "script/**"
+    - "tests/data/**"

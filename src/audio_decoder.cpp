@@ -27,6 +27,11 @@ static constexpr const char* TAG = "micro_decoder.audio_decoder";
 static constexpr uint32_t MAX_POTENTIALLY_FAILED_COUNT = 10;
 static constexpr uint32_t READ_TIMEOUT_MS = 20;
 
+#ifdef MICRO_DECODER_CODEC_OPUS
+// Output room micro-opus (>= 0.6.0) needs for each call on a mono or stereo stream
+static constexpr uint32_t OPUS_MIN_OUTPUT_MS = 20;
+#endif
+
 #ifdef MICRO_DECODER_CODEC_VORBIS
 // Data after a Vorbis stream that isn't another chained link: skipped up to this much (more
 // than any file's trailing tags), then the playback fails
@@ -542,16 +547,21 @@ AudioDecoder::FileDecoderState AudioDecoder::decode_opus(const uint8_t* data, si
             this->output_may_be_pending_ = true;
         }
     } else if (result == micro_opus::OGG_OPUS_OUTPUT_BUFFER_TOO_SMALL) {
-        // micro-opus (>= 0.5.0) returns this for a buffer smaller than one frame, before it
-        // reads any audio, and for multistream (more than 2 channels), which needs room for
-        // the whole packet and drops the packet that returned it. Mono and stereo otherwise
-        // output a packet that doesn't fit over several calls. Before the first audio packet
-        // the required size is still 0, so grow to at least one frame, or the next call
-        // returns this again without end.
-        const size_t frame_bytes =
-            static_cast<size_t>(this->opus_decoder_->get_channels()) * sizeof(int16_t);
-        if (!this->ensure_output_capacity(
-                std::max(this->opus_decoder_->get_required_output_buffer_size(), frame_bytes))) {
+        // Mono and stereo need 20 ms (one sample per channel in 0.5.x) and consume nothing
+        // until they get it; multistream, and every stream before 0.5.0, needs the whole
+        // packet. The required size is 0 before the first audio packet.
+        const size_t min_output_bytes = static_cast<size_t>(this->opus_decoder_->get_sample_rate() /
+                                                            1000 * OPUS_MIN_OUTPUT_MS) *
+                                        this->opus_decoder_->get_channels() * sizeof(int16_t);
+        const size_t target =
+            std::max(this->opus_decoder_->get_required_output_buffer_size(), min_output_bytes);
+        if (this->output_buffer_.capacity() >= target) {
+            // Growing can't help, so calling again would never end
+            MD_LOGE(TAG, "Opus output buffer too small at %lu bytes",
+                    static_cast<unsigned long>(this->output_buffer_.capacity()));
+            return FileDecoderState::FAILED;
+        }
+        if (!this->output_buffer_.reallocate(target)) {
             return FileDecoderState::FAILED;
         }
     } else {
